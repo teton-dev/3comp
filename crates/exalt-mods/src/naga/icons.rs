@@ -1,25 +1,32 @@
-//! Recall Fate's clock icon: `systems/icon_E.ctpk.lz` with `menu.tga` made taller, and the HD
-//! pack's sheet for the new texture.
+//! Recall Fate's clock icon: `systems/icon_E.ctpk.lz` in a free corner of `menu.tga`, and the HD
+//! pack's sheet for the changed texture.
 //!
 //! The map menu draws an item's icon with `0x2BF4D4(sheet, index, colour, ...)`: indices below 56
 //! are 32x32 cells of `menu.tga` (256x256 RGBA4), 8 a row; 56-99 are 16x16 icons from y 224; 100
-//! and up the 24x24 unit portraits at y 208 and 232. No cell is free (the bottom halves of cells
-//! 52-55 hold portraits), so `menu.tga` grows to 256x512 and the clock goes at (0, 256), below
-//! everything the game draws. The texture's first 256 rows stay byte for byte (tiles run across,
-//! then down, so the new rows are appended), and `recall_fate.c` draws index `CLOCK_INDEX` from
-//! there (its override of 0x2BF4D4).
+//! and up the 24x24 unit portraits at y 208 and 232. No 32x32 cell is free (the bottom halves of
+//! cells 52-55 hold portraits), but a tile's art is only its middle 22x22 (`TILE_MARGIN` around
+//! 24x24), and that fits the empty 24x24 at (64, 224), between the 16x16 icons and the portraits.
+//! `recall_fate.c` draws index `RF_CLOCK_ICON` from there (its override of 0x2BF4D4).
+//!
+//! The sheet must not grow: the game loads the file into its heap early and everything after it
+//! moves with its size. With the sheet 256x512, the army's gold was 0x20000 further on, and cheats
+//! that write it at its address (Max Gold) wrote over something else (teton-dev/3comp#15).
 //!
 //! The tile is the game's own (Suspend's, cell 0x19) with its glyph painted out and recoloured
 //! blue; the clock glyph is ours (`art/clock-32.png`, `art/clock-128.png`, from
 //! `art/clock_glyph.py`). With the user's HD pack (`--hd <pack folder>`), its sheet for `menu.tga`
-//! (found by the original texture's hash) gets the same 256 rows (x4) added, the HD tile made the
-//! same way, and is written under the new texture's hash, once for each way packs hash, into the
+//! (found by the original texture's hash) gets the HD tile, made the same way, at the same
+//! place (x4) and is written under the new texture's hash, once for each way packs hash, into the
 //! layer's `textures` folder, which ExaltDS links into the game's texture pack.
 
 use std::path::Path;
 
-/// the 32x32 cell the clock is drawn from, in the 0-55 numbering continued downwards
-pub const CLOCK_CELL: (u32, u32) = (0, 256);
+/// where the clock is in menu.tga, CLOCK_SIZE square (RF_CLOCK_X and RF_CLOCK_Y in recall_fate.c)
+pub const CLOCK_AT: (u32, u32) = (64, 224);
+/// what of a 32x32 tile is empty on each side and is left out (RF_CLOCK_MARGIN in recall_fate.c)
+const TILE_MARGIN: u32 = 4;
+const CLOCK_SIZE: u32 = 32 - 2 * TILE_MARGIN;
+const SHEET_SIZE: u32 = 256;
 const SOURCE_CELL: u32 = 0x19; // Suspend's tile
 const CLOCK_32: &[u8] = include_bytes!("../../art/clock-32.png");
 const CLOCK_128: &[u8] = include_bytes!("../../art/clock-128.png");
@@ -194,7 +201,7 @@ fn write_png(path: &Path, picture: &Picture) -> Result<(), String> {
 }
 
 /// the clock tile: Suspend's tile from sheet (scale 1 or 4), its glyph painted out, blue, the
-/// clock on it
+/// clock on it, without its margin
 fn clock_tile(sheet: &Picture, scale: u32) -> Result<Picture, String> {
     let (x, y) = (SOURCE_CELL % 8 * 32 * scale, SOURCE_CELL / 8 * 32 * scale);
     let mut tile = sheet.crop(x, y, 32 * scale, 32 * scale);
@@ -206,7 +213,7 @@ fn clock_tile(sheet: &Picture, scale: u32) -> Result<Picture, String> {
     }
     tile.hue(BLUE);
     tile.over(&read_png(if scale == 1 { CLOCK_32 } else { CLOCK_128 })?);
-    Ok(tile)
+    Ok(tile.crop(TILE_MARGIN * scale, TILE_MARGIN * scale, CLOCK_SIZE * scale, CLOCK_SIZE * scale))
 }
 
 /// the texture's hash as packs name it, both ways: (bytes as memory holds them, Citra's rows)
@@ -229,11 +236,10 @@ pub struct Icons {
     /// hashes of the original and the new menu.tga, (bytes, rows) each
     pub old_hashes: (u64, u64),
     pub new_hashes: (u64, u64),
-    pub new_size: (u32, u32),
-    tile_32: Picture,
+    tile: Picture,
 }
 
-/// icon_E.ctpk with menu.tga 256x512 and the clock at CLOCK_CELL
+/// icon_E.ctpk with the clock at CLOCK_AT in menu.tga, every size and place in it unchanged
 pub fn build(ctpk: &[u8]) -> Result<Icons, String> {
     let (data_at, list) = entries(ctpk)?;
     let menu = list.iter().find(|e| e.name == "menu.tga").ok_or("icon_E.ctpk has no menu.tga")?;
@@ -242,54 +248,21 @@ pub fn build(ctpk: &[u8]) -> Result<Icons, String> {
     }
     let start = data_at + menu.offset as usize;
     let old = &ctpk[start..start + menu.size as usize];
-    let (w, h) = (256u32, 512u32);
-    let old_sheet = Picture { w, h: 256, px: decode(old, w, 256) };
-    let mut sheet = Picture { w, h, px: vec![[0; 4]; (w * h) as usize] };
-    sheet.paste(&old_sheet, 0, 0);
-    let tile_32 = clock_tile(&old_sheet, 1)?;
-    sheet.paste(&tile_32, CLOCK_CELL.0, CLOCK_CELL.1);
-    let new = encode(&sheet.px, w, h);
-    if new[..old.len()] != *old {
-        return Err("menu.tga: the first 256 rows changed".into());
+    let size = SHEET_SIZE;
+    let mut sheet = Picture { w: size, h: size, px: decode(old, size, size) };
+    if sheet.crop(CLOCK_AT.0, CLOCK_AT.1, CLOCK_SIZE, CLOCK_SIZE).px.iter().any(|p| p[3] != 0) {
+        return Err(format!("menu.tga is not empty at {CLOCK_AT:?}, where the clock goes"));
     }
-    // the new file: menu.tga's data grows by `grow`, the textures after it move down
-    let grow = (new.len() - old.len()) as u32;
-    let mut out = Vec::with_capacity(ctpk.len() + grow as usize);
-    out.extend_from_slice(&ctpk[..start]);
-    out.extend_from_slice(&new);
-    out.extend_from_slice(&ctpk[start + old.len()..]);
-    let put = |out: &mut Vec<u8>, at: usize, v: u32| out[at..at + 4].copy_from_slice(&v.to_le_bytes());
-    put(&mut out, 0xC, u32_at(ctpk, 0xC) + grow); // the data's size
-    for e in &list {
-        if e.offset > menu.offset {
-            put(&mut out, e.at + 8, e.offset + grow);
-        }
-    }
-    put(&mut out, menu.at + 4, new.len() as u32);
-    out[menu.at + 0x12..menu.at + 0x14].copy_from_slice(&(h as u16).to_le_bytes());
-    if u32_at(ctpk, menu.sizes_at) != menu.size {
-        return Err("icon_E.ctpk: menu.tga's size table entry is not where expected".into());
-    }
-    put(&mut out, menu.sizes_at, new.len() as u32);
-    // reads back
-    let (_, again) = entries(&out)?;
-    let m = again.iter().find(|e| e.name == "menu.tga").unwrap();
-    if (m.width, m.height, m.size) != (256, 512, new.len() as u32) {
-        return Err("icon_E.ctpk: menu.tga reads back wrong".into());
-    }
-    for (a, b) in list.iter().zip(&again) {
-        if a.name != "menu.tga" {
-            let (x, y) = (data_at + a.offset as usize, data_at + b.offset as usize);
-            if ctpk[x..x + a.size as usize] != out[y..y + b.size as usize] {
-                return Err(format!("icon_E.ctpk: {} moved wrong", a.name));
-            }
-        }
-    }
-    Ok(Icons { ctpk: out, old_hashes: pack_hashes(old, w, 256), new_hashes: pack_hashes(&new, w, h), new_size: (w, h), tile_32 })
+    let tile = clock_tile(&sheet, 1)?;
+    sheet.paste(&tile, CLOCK_AT.0, CLOCK_AT.1);
+    let new = encode(&sheet.px, size, size);
+    let mut out = ctpk.to_vec();
+    out[start..start + old.len()].copy_from_slice(&new);
+    Ok(Icons { old_hashes: pack_hashes(old, size, size), new_hashes: pack_hashes(&new, size, size), ctpk: out, tile })
 }
 
 /// pictures for the layer's textures folder from the user's HD pack, when it has menu.tga's sheet:
-/// the sheet made taller with the HD clock tile, under the new hash (both ways)
+/// the sheet with the HD clock tile, under the new hash (both ways)
 pub fn hd(icons: &Icons, pack: &Path, out: &Path) -> Result<Option<String>, String> {
     let names = [icons.old_hashes.0, icons.old_hashes.1].map(|h| format!("_{h:016X}_"));
     let mut found = None;
@@ -306,26 +279,24 @@ pub fn hd(icons: &Icons, pack: &Path, out: &Path) -> Result<Option<String>, Stri
         }
     }
     let Some(path) = found else { return Ok(None) };
-    let old = read_png(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?)?;
-    if old.w != old.h || old.w % 256 != 0 {
-        return Err(format!("{}: {}x{}, not a square multiple of 256", path.display(), old.w, old.h));
+    let mut sheet = read_png(&std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?)?;
+    if sheet.w != sheet.h || sheet.w % SHEET_SIZE != 0 {
+        return Err(format!("{}: {}x{}, not a square multiple of 256", path.display(), sheet.w, sheet.h));
     }
-    let scale = old.w / 256;
+    let scale = sheet.w / SHEET_SIZE;
     let tile = if scale == 4 {
-        clock_tile(&old, 4)?
+        clock_tile(&sheet, 4)?
     } else {
         // another scale: the 1x tile, enlarged
         let k = scale;
-        let px = (0..32 * k).flat_map(|y| (0..32 * k).map(move |x| (x, y))).map(|(x, y)| icons.tile_32.px[((y / k) * 32 + x / k) as usize]).collect();
-        Picture { w: 32 * k, h: 32 * k, px }
+        let size = CLOCK_SIZE * k;
+        let px = (0..size).flat_map(|y| (0..size).map(move |x| (x, y))).map(|(x, y)| icons.tile.px[((y / k) * CLOCK_SIZE + x / k) as usize]).collect();
+        Picture { w: size, h: size, px }
     };
-    let mut sheet = Picture { w: old.w, h: old.h * 2, px: vec![[0; 4]; (old.w * old.h * 2) as usize] };
-    sheet.paste(&old, 0, 0);
-    sheet.paste(&tile, CLOCK_CELL.0 * scale, CLOCK_CELL.1 * scale);
+    sheet.paste(&tile, CLOCK_AT.0 * scale, CLOCK_AT.1 * scale);
     std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    let (w, h) = icons.new_size;
     for hash in [icons.new_hashes.0, icons.new_hashes.1] {
-        let file = out.join(format!("tex1_{w}x{h}_{hash:016X}_{RGBA4}.png"));
+        let file = out.join(format!("tex1_{SHEET_SIZE}x{SHEET_SIZE}_{hash:016X}_{RGBA4}.png"));
         write_png(&file, &sheet)?;
         println!("{} ({}x{})", file.display(), sheet.w, sheet.h);
     }
@@ -340,6 +311,67 @@ mod tests {
     fn rgba4_round_trips() {
         let px: Vec<[u8; 4]> = (0..64 * 16).map(|i| [(i * 17 % 256) as u8 / 17 * 17, 0x11, 0xEE, 0xFF]).collect();
         assert_eq!(decode(&encode(&px, 32, 32), 32, 32), px);
+    }
+
+    /// a CTPK of opaque 256x256 RGBA4 textures of these names, with the clock's place empty
+    fn ctpk(names: &[&str]) -> Vec<u8> {
+        const TEXTURE: usize = 0x20000;
+        let mut texels = vec![[0x22, 0x66, 0xAA, 0xFF]; (SHEET_SIZE * SHEET_SIZE) as usize];
+        for y in 0..CLOCK_SIZE {
+            for x in 0..CLOCK_SIZE {
+                texels[((CLOCK_AT.1 + y) * SHEET_SIZE + CLOCK_AT.0 + x) as usize] = [0; 4];
+            }
+        }
+        let mut out = vec![0; 0x20 + names.len() * 0x20];
+        out[..4].copy_from_slice(b"CTPK");
+        out[6..8].copy_from_slice(&(names.len() as u16).to_le_bytes());
+        for (i, name) in names.iter().enumerate() {
+            let (at, name_at) = (0x20 + i * 0x20, out.len() as u32);
+            out.extend_from_slice(name.as_bytes());
+            out.push(0);
+            for (field, value) in [(0, name_at), (4, TEXTURE as u32), (8, (i * TEXTURE) as u32), (0xC, RGBA4), (0x10, SHEET_SIZE << 16 | SHEET_SIZE)] {
+                out[at + field..at + field + 4].copy_from_slice(&value.to_le_bytes());
+            }
+        }
+        let data = out.len() as u32;
+        out[8..12].copy_from_slice(&data.to_le_bytes());
+        for _ in names {
+            out.extend(encode(&texels, SHEET_SIZE, SHEET_SIZE));
+        }
+        out
+    }
+
+    /// a bigger file would move the game's heap, and what cheats write in it (teton-dev/3comp#15)
+    #[test]
+    fn the_clock_changes_its_own_texels_and_no_size_or_place() {
+        let before = ctpk(&["item.tga", "menu.tga", "skill.tga"]);
+        let after = build(&before).unwrap().ctpk;
+        assert_eq!(after.len(), before.len());
+        let (data, list) = entries(&before).unwrap();
+        assert_eq!(after[..data], before[..data]);
+        for e in &list {
+            let at = data + e.offset as usize;
+            let (old, new) = (&before[at..at + e.size as usize], &after[at..at + e.size as usize]);
+            if e.name != "menu.tga" {
+                assert_eq!(old, new, "{}", e.name);
+                continue;
+            }
+            let (old, new) = (decode(old, SHEET_SIZE, SHEET_SIZE), decode(new, SHEET_SIZE, SHEET_SIZE));
+            let clock = |i: usize| {
+                let (x, y) = (i as u32 % SHEET_SIZE, i as u32 / SHEET_SIZE);
+                (CLOCK_AT.0..CLOCK_AT.0 + CLOCK_SIZE).contains(&x) && (CLOCK_AT.1..CLOCK_AT.1 + CLOCK_SIZE).contains(&y)
+            };
+            assert!((0..old.len()).all(|i| clock(i) || old[i] == new[i]));
+            assert!((0..old.len()).any(|i| clock(i) && new[i][3] != 0));
+        }
+    }
+
+    #[test]
+    fn a_sheet_with_something_where_the_clock_goes_is_refused() {
+        let mut full = ctpk(&["menu.tga"]);
+        let data = entries(&full).unwrap().0;
+        full[data..].fill(0xFF);
+        assert!(build(&full).is_err_and(|e| e.contains("not empty")));
     }
 
     #[test]

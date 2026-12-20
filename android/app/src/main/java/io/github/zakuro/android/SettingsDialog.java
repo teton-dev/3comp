@@ -393,6 +393,7 @@ final class SettingsDialog {
             case "none": return "Nothing (turns a button off)";
             case "motion_gate": return "Stick-motion button";
             case "dpad": return "D-pad";
+            case "auto": return "Automatic";
             case "gpu": return "GPU";
             case "cpu": return "CPU";
             case "async": return "Asynchronous";

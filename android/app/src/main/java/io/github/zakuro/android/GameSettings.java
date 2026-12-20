@@ -143,11 +143,15 @@ final class GameSettings {
         throw new IllegalArgumentException("No such setting: " + key);
     }
     static final String[] BINDING_TARGETS = {"fast_forward","fast_forward_down","touch_screen","quick_save","quick_load","a","b","x","y","l","r","zl","zr","start","select","up","down","left","right","none","motion_gate"};
-    /** The values the menus offer for the stick and sound numbers (GameMenus, Sidebar), and their names. */
+    /** The values the menus offer for the stick, motion and sound numbers (GameMenus, Sidebar), and their names. */
     static final float[] DEADZONES = {0f, 0.05f, 0.1f, 0.15f, 0.2f, 0.25f, 0.3f, 0.4f, 0.5f};
     static final String[] DEADZONE_NAMES = {"0%", "5%", "10%", "15%", "20%", "25%", "30%", "40%", "50%"};
     static final float[] CURSOR_SPEEDS = {0.5f, 0.75f, 1f, 1.5f, 2f, 3f, 4f, 5f};
     static final String[] CURSOR_SPEED_NAMES = {"0.5×", "0.75×", "1×", "1.5×", "2×", "3×", "4×", "5×"};
+    static final float[] MOTION_SENSITIVITIES = {0.25f, 0.5f, 0.75f, 1f, 1.5f, 2f, 3f, 4f, 5f};
+    static final String[] MOTION_SENSITIVITY_NAMES = {"0.25×", "0.5×", "0.75×", "1×", "1.5×", "2×", "3×", "4×", "5×"};
+    /** What a menu says about the gyro: the runtime calibrates it each time play starts or goes on. */
+    static final String MOTION_NOTE = "The gyro calibrates each time play starts or resumes. Hold the device still for a moment then.";
     static final float[] VOLUMES = {1f, 0.9f, 0.8f, 0.7f, 0.6f, 0.5f, 0.4f, 0.3f, 0.2f, 0.1f, 0f}; // loudest first: a step turns it down
     static final String[] VOLUME_NAMES = {"100%", "90%", "80%", "70%", "60%", "50%", "40%", "30%", "20%", "10%", "0%"};
     final String id;

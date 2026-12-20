@@ -288,7 +288,7 @@ fn build_icon(read: &dyn Fn(&str) -> Result<Vec<u8>, String>, out: &Path, hd: Op
     let file = out.join("romfs").join(&path);
     std::fs::create_dir_all(file.parent().unwrap()).map_err(|e| e.to_string())?;
     std::fs::write(&file, &packed).map_err(|e| format!("{}: {e}", file.display()))?;
-    println!("{} ({} bytes): menu.tga 256x512, the clock at {:?}", file.display(), packed.len(), icons::CLOCK_CELL);
+    println!("{} ({} bytes): the clock at {:?} in menu.tga", file.display(), packed.len(), icons::CLOCK_AT);
     println!("menu.tga hashes: was {:016X} (bytes) / {:016X} (rows), now {:016X} / {:016X}",
         icons.old_hashes.0, icons.old_hashes.1, icons.new_hashes.0, icons.new_hashes.1);
     if let Some(pack) = hd {

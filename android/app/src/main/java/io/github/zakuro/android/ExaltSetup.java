@@ -518,7 +518,9 @@ final class ExaltSetup {
 
     /**
      * Builds the game's code again from the mods switched on now (Exalt.codePending says when that is due) and its
-     * installed update, keeping the game, its DLC, update, saves and settings. Blocking: a worker thread.
+     * installed update, keeping the game, its DLC, update, saves and settings. Awakening's Naga's Tear layer is made
+     * again with it, on or off as it was: the code draws the clock from the layer's icon sheet, where this app's layer
+     * has it. Blocking: a worker thread.
      */
     static void rebuild(Context c, String id, Ui ui) throws Exception {
         Workspace job = Workspace.begin(new File(c.getFilesDir(), "setup"));
@@ -546,13 +548,15 @@ final class ExaltSetup {
             long free = new StatFs(c.getFilesDir().getAbsolutePath()).getAvailableBytes();
             if (free < WORK_BYTES) throw new IOException(String.format(Locale.ROOT, "Rebuilding needs about %.1f GB free; this device has %.1f GB.", WORK_BYTES / 1e9, free / 1e9));
             ui.say("Checking the mods…");
-            build(c, id, romFile, setup, installedUpdate(c, id), false, false, ui);
+            Exalt.Layer naga = EmblemGames.entry(id).awakeningMods ? Exalt.naga(c, id) : null;
+            File built = build(c, id, romFile, setup, installedUpdate(c, id), false, naga != null, ui);
             ui.say("Installing…");
             wasUnfinished = EmblemGames.setupUnfinished(c, id);
             EmblemGames.setSetupUnfinished(c, id, true);
             installing = true;
             GameImport.installBuilt(c, id, EmblemGames.entry(id).name, romFile, new File(setup, "work/title.so"), dlcFile, card);
             installed = true;
+            if (naga != null) putLayer(Exalt.layers(c, id), built, naga.name, NAGA);
             recordBuild(c, id);
             EmblemGames.setSetupUnfinished(c, id, false);
             Exalt.apply(c, id, true);
@@ -561,6 +565,15 @@ final class ExaltSetup {
             if (installing && !installed) EmblemGames.setSetupUnfinished(c, id, wasUnfinished);
             job.end();
         }
+    }
+
+    /** Puts the layer name that build made into the game's layers, in place of its layer old. */
+    static void putLayer(File home, File built, String old, String name) throws IOException {
+        GameImport.remove(new File(home, old));
+        File layer = new File(built, name);
+        // the layers of a game kept on a microSD card are there (home links to them): copied, as a move can't cross
+        if (Files.isSymbolicLink(home.toPath())) GameImport.copyTree(layer, new File(home, name));
+        else Files.move(layer.toPath(), new File(home, name).toPath());
     }
 
     private static void link(File from, File to) throws IOException {
@@ -650,13 +663,7 @@ final class ExaltSetup {
                 File home = Exalt.layers(c, id);
                 GameImport.mkdir(home);
                 for (Exalt.Layer l : Exalt.list(c, id)) if (l.feet() || l.naga()) Exalt.delete(c, id, l.name);
-                for (String name : new String[]{FEET, NAGA}) {
-                    File layer = new File(built, name);
-                    if (!layer.isDirectory()) continue;
-                    // the layers of a game kept on a microSD card are there (home links to them): copied, as a move can't cross
-                    if (Files.isSymbolicLink(home.toPath())) GameImport.copyTree(layer, new File(home, name));
-                    else Files.move(layer.toPath(), new File(home, name).toPath());
-                }
+                for (String name : new String[]{FEET, NAGA}) if (new File(built, name).isDirectory()) putLayer(home, built, name, name);
                 Exalt.setOn(c, id, FEET, true);
                 Exalt.setOn(c, id, NAGA, r.naga);
             }

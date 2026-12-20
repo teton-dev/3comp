@@ -524,13 +524,17 @@ public final class Game extends NativeActivity {
     }); }
     public void showNativeMessage(String text) { runOnUiThread(() -> android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()); }
     private int dp(int n) { return Math.round(n * getResources().getDisplayMetrics().density); }
+    /** Turns the game as its Display orientation setting says. */
+    private void useOrientation() {
+        String orientation = (String) settings.values.get("orientation");
+        setRequestedOrientation(orientation.equals("portrait") ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
+                : orientation.equals("auto") ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+    }
     private void overlays() {
         String id = getIntent().getStringExtra("game_id");
         if (id == null) return;
         settings = GameSettings.load(this, id);
-        String orientation=(String)settings.values.get("orientation");
-        setRequestedOrientation(orientation.equals("portrait") ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_PORTRAIT
-                : orientation.equals("auto") ? android.content.pm.ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR : android.content.pm.ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE);
+        useOrientation();
         if(settings.flag("show_battery") || exalt) {
             registerReceiver(batteryReceiver,new android.content.IntentFilter(android.content.Intent.ACTION_BATTERY_CHANGED)); batteryRegistered=true;
         }
@@ -590,12 +594,16 @@ public final class Game extends NativeActivity {
         }
     }
     /**
-     * The sidebar's choices that no command above carries (the overlays, sticks, sound and controller bindings), from
-     * now on: the overlay switches into this launch's copy for the corner's next tick, the rest to the native side.
+     * The sidebar's choices that no command above carries (the overlays, orientation, sticks, sound and controller
+     * bindings), from now on: the overlay switches into this launch's copy for the corner's next tick, the rest to the
+     * native side.
      */
     void useLiveSettings(GameSettings from) {
         for (String key : new String[]{"show_fps", "show_clock", "show_battery"}) settings.values.put(key, from.values.get(key));
         if (!settings.flag("show_fps")) nativeStats = "";
+        // only its own change: any other would undo the touch controls' rotate button
+        Object orientation = from.values.get("orientation");
+        if (!orientation.equals(settings.values.put("orientation", orientation))) useOrientation();
         nativeLiveSettings(from.json());
     }
     /** The sidebar's reset of the touch controls' arrangement, which every game shares; which controls show is kept. */

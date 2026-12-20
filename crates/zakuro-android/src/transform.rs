@@ -1,6 +1,10 @@
 //! Platform-independent transforms; also testable with `rustc --test`.
 use std::path::{Path, PathBuf};
 
+/// How far from 1 g a handheld at rest may read. Accelerometers are off by more than a few percent (an AYN Thor reads
+/// 1.11 g); that it stays put is told by the gyro and by gravity keeping its direction and size.
+const REST_TOLERANCE_G: f32 = 0.15;
+
 /// Calibrate once per sensor enable, only after half a second held still.
 #[derive(Default)]
 pub struct GyroCalibration {
@@ -28,7 +32,7 @@ impl GyroCalibration {
             .iter()
             .chain(gyro.iter())
             .all(|v| v.is_finite())
-            && (norm(acceleration) - 1.0).abs() <= 0.03
+            && (norm(acceleration) - 1.0).abs() <= REST_TOLERANCE_G
             && norm(gyro) <= 0.5
             && self
                 .gravity
@@ -144,6 +148,16 @@ mod tests {
         calibration.observe([0.0, 1.0, 0.0], [0.0, 0.0, 30.0], 600_000_000);
         assert_eq!(calibration.bias, Some(bias));
         assert!((calibration.correct([0.0, 0.0, 30.05])[2] - 30.0).abs() < 0.00001);
+    }
+    #[test]
+    fn calibrates_where_the_accelerometer_reads_heavy() {
+        let mut calibration = GyroCalibration::default();
+        let bias = [0.1, -0.2, 0.05];
+        // an AYN Thor lying still: -0.32, -2.52, 10.55 m/s²
+        for i in 0..=50 {
+            calibration.observe([-0.033, -0.257, 1.076], bias, i * 10_000_000);
+        }
+        assert_eq!(calibration.bias, Some(bias));
     }
     #[test]
     fn calibration_rejects_motion_variance_and_sample_gaps() {

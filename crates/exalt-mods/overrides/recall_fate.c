@@ -82,11 +82,11 @@
 #define RF_DRAW_MODE 0x002F4F4Cu
 #define RF_DRAW_QUAD 0x002E23B8u   /* r0 colour; s0-s4 as given, s5/s6 the texel the cell starts at */
 #define RF_DRAW_END 0x002F4E70u
-/* the clock: an index no game icon uses, drawn from the cell tools/naga-tear adds to menu.tga
-   (256x512 in the layer, the clock at x 0, y 256; icons.rs) */
+/* the clock: an index no game icon uses, drawn from the tile the layer adds to menu.tga (naga/icons.rs) */
 #define RF_CLOCK_ICON 0x7C10u
-#define RF_CLOCK_X 0.0f
-#define RF_CLOCK_Y 256.0f
+#define RF_CLOCK_X 64.0f   /* CLOCK_AT in naga/icons.rs */
+#define RF_CLOCK_Y 224.0f
+#define RF_CLOCK_MARGIN 4.0f /* what a 32x32 cell has around it */
 
 #define RF_NAME 0x38u        /* UTF-16, 31 characters */
 #define RF_HELP 0x78u        /* UTF-16, 43 characters */
@@ -553,12 +553,18 @@ RECOMP_OVERRIDE(0x003D8460) {
 /* ---- the clock icon ----
    0x2BF4D4 (sheet r0, index r1, colour r2; s0/s1 where, s2-s4 passed on) draws index < 56 from
    the 32x32 cell (index % 8 * 32, index / 8 * 32) of menu.tga. For RF_CLOCK_ICON this does the
-   same steps with the clock's cell, below the game's 256 rows. Without the layer's taller sheet the
-   cell is empty and the row shows no icon. */
+   same steps with the clock's 24x24, placed as the middle of such a cell. Without the layer's
+   sheet that place is empty and the row shows no icon. */
 static uint32_t rf_float_bits(float value) {
     uint32_t bits;
     memcpy(&bits, &value, 4);
     return bits;
+}
+
+static uint32_t rf_float_add(uint32_t bits, float add) {
+    float value;
+    memcpy(&value, &bits, 4);
+    return rf_float_bits(value + add);
 }
 
 RECOMP_OVERRIDE(0x002BF4D4) {
@@ -572,6 +578,10 @@ RECOMP_OVERRIDE(0x002BF4D4) {
     RF_GUEST_CALL(RF_DRAW_TEXTURE, link);
     RF_GUEST_CALL(RF_DRAW_MODE, link);
     memcpy(ctx->vfp, place, sizeof place);
+    for (int side = 0; side < 2; side++) {
+        ctx->vfp[side] = rf_float_add(place[side], RF_CLOCK_MARGIN);              /* where */
+        ctx->vfp[3 + side] = rf_float_add(place[3 + side], -2 * RF_CLOCK_MARGIN); /* size */
+    }
     ctx->vfp[5] = rf_float_bits(RF_CLOCK_X);
     ctx->vfp[6] = rf_float_bits(RF_CLOCK_Y);
     ctx->r[0] = colour;

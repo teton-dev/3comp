@@ -6,7 +6,8 @@
 //! width u32, height u32, then width*height*4 straight RGBA8 bytes, top row first.
 //! Meshes follow in stable (model render layer, mesh priority, source order):
 //! texture index i32 (-1 = white), blend u8 (0 opaque, 1 SRC_ALPHA/ONE_MINUS_SRC_ALPHA,
-//! 2 SRC_ALPHA/ONE), depth-write u8 (0/1), two zero padding bytes, vertex count
+//! 2 SRC_ALPHA/ONE), depth-write u8 (0/1), depth-always u8 (0/1: drawn whatever is
+//! in front of it), a zero padding byte, vertex count
 //! u32, index count u32; vertices are five f32 (x y z u v) then four RGBA8 bytes;
 //! triangle-list indices are u16, followed by zero padding to a 4-byte boundary.
 //! UVs address the top-first texture rows (v=0 is the first row). Use linear
@@ -19,7 +20,9 @@
 //! Multi-texture surfaces are baked through zakuro-gpu's existing TEV evaluator
 //! into a 512-square texture, projected onto their front (nearest layer wins
 //! where a surface has depth); surfaces seen edge-on are dropped.
-//! Models of the first regional CGFX are drawn after the common ones, at rest. Billboard modes face +Z at their
+//! Models of the CGFX for the game's region (cart_art::cbmd_graphics) are drawn after the
+//! common ones, at rest, and its textures stand in for the common ones of the same name
+//! (Ultra Moon's common logo is a blank, replaced in each language). Billboard modes face +Z at their
 //! world position. Unsupported material targets retain rest values, fog is
 //! ignored, and lighting uses a fixed white front-upper-left light (0.6 ambient).
 //! Cube textures use their +Z face; camera cube and sphere environment maps take
@@ -112,7 +115,7 @@ fn srt(s: [f32; 3], r: [f32; 3], t: [f32; 3]) -> Matrix {
     mul([[1.,0.,0.,t[0]],[0.,1.,0.,t[1]],[0.,0.,1.,t[2]]], mul(mul(rz,ry),mul(rx,[[s[0],0.,0.,0.],[0.,s[1],0.,0.],[0.,0.,s[2],0.]])))
 }
 #[derive(Clone)]
-struct Bone { name: String, parent: i32, scale: [f32;3], rotation: [f32;3], translation: [f32;3], inverse: Matrix, billboard: bool }
+struct Bone { name: String, parent: i32, scale: [f32;3], rotation: [f32;3], translation: [f32;3], inverse: Matrix, billboard: u32, compensate: bool }
 fn world_pose(bones: &[Bone], root: Matrix) -> Result<Vec<Matrix>> {
     let mut pose = vec![None; bones.len()];
     for _ in 0..bones.len() {
@@ -120,12 +123,18 @@ fn world_pose(bones: &[Bone], root: Matrix) -> Result<Vec<Matrix>> {
             if pose[i].is_some() { continue; }
             let parent = if b.parent == -1 { Some(root) } else { *pose.get(b.parent as usize).ok_or("bone parent out of range")? };
             if let Some(p) = parent {
+                // Segment scale compensation takes the parent's own scale out again: nothing to do for a
+                // parent of scale one, as in every banner seen. Others need a different hierarchy evaluation.
+                require(!b.compensate || b.parent == -1 || bones[b.parent as usize].scale == [1.;3], "segment scale compensation")?;
                 let mut world = mul(p,srt(b.scale,b.rotation,b.translation));
-                if b.billboard {
+                if b.billboard != 0 {
                     // Keep the world-space anchor and accumulated scale, but face
-                    // the viewer, including when an ancestor/model was rotated.
-                    let scale: [f32;3] = std::array::from_fn(|j| (0..3).map(|k| world[k][j]*world[k][j]).sum::<f32>().sqrt());
-                    for i in 0..3 { for j in 0..3 { world[i][j] = if i==j {scale[j]} else {0.}; } }
+                    // the viewer, including when an ancestor/model was rotated. The
+                    // screen modes (3, 4) keep the bone's own roll: A Link Between
+                    // Worlds' logo lies on its side in its geometry.
+                    let scale = std::array::from_fn(|j| (0..3).map(|k| world[k][j]*world[k][j]).sum::<f32>().sqrt());
+                    let roll = if matches!(b.billboard,3|4) {b.rotation[2]} else {0.};
+                    world = srt(scale,[0.,0.,roll],std::array::from_fn(|k| world[k][3]));
                 }
                 pose[i] = Some(world);
             }
@@ -134,14 +143,18 @@ fn world_pose(bones: &[Bone], root: Matrix) -> Result<Vec<Matrix>> {
     pose.into_iter().map(|m| m.ok_or_else(|| "cyclic bone hierarchy".into())).collect()
 }
 
-// Frame zero needs only a curve's first key, provided that key is at zero.
-// Curves starting earlier require interpolation; reject those rather than guess.
+// Frame zero needs only a curve's first key: the one at zero, or the one a curve that
+// starts later holds until then when it does not repeat backwards (pre-repeat 0; SPICA's
+// GetFrameValue holds it too). Key frames count from their segment's start. Curves
+// starting earlier require interpolation; reject those rather than guess.
 fn frame_zero(r: &Reader, at: usize) -> Result<f32> {
-    require(r.f(at)? == 0. && r.f(at+4)? >= 0., "curve does not start at frame zero")?;
+    let start = r.f(at)?;
+    require(start >= 0. && r.f(at+4)? >= start, "curve starts before frame zero")?;
+    require(start == 0. || r.bytes(at+8,1)?[0] == 0, "curve repeats before its start")?;
     if r.u(at+12)? & 2 != 0 { return r.f(at+16); }
-    require(r.u(at+16)? == 1, "multiple curve segments")?;
+    require(r.u(at+16)? >= 1, "curve without segments")?;
     let s = r.ptr(at+20)?;
-    require(r.f(s)? == 0., "segment does not start at frame zero")?;
+    require(r.f(s)? == start, "first segment does not start with its curve")?;
     let flags = r.u(s+8)?;
     if flags & 1 != 0 { return r.f(s+12); }
     let n = r.u(s+12)? as usize;
@@ -160,7 +173,7 @@ fn frame_zero(r: &Reader, at: usize) -> Result<f32> {
         7 => { let w=r.u(k)?; ((w&0xfff) as f32,(w>>12) as f32) },
         _ => unreachable!(),
     };
-    require(frame == 0., "first key is not frame zero")?;
+    require(frame == 0., "first key is not at its segment's start")?;
     Ok(if quantized { value*r.f(s+20)?+r.f(s+24)? } else { value })
 }
 struct Track { name: String, flags: u32, kind: u32, data: usize }
@@ -200,7 +213,7 @@ fn animated_components(r: &Reader, t: &Track, values: &mut [f32]) -> Result<()> 
 struct Texture { width: u32, height: u32, rgba: Vec<u8> }
 #[derive(Clone, Copy, Debug)]
 struct Vertex { position: [f32;3], uv: [f32;2], color: [u8;4] }
-struct Mesh { texture: i32, blend: u8, depth_write: bool, vertices: Vec<Vertex>, indices: Vec<u16>, order: (u32,u8) }
+struct Mesh { texture: i32, blend: u8, depth_write: bool, depth_always: bool, vertices: Vec<Vertex>, indices: Vec<u16>, order: (u32,u8) }
 #[derive(Debug)]
 struct Camera { position: [f32;3], target: [f32;3], up: [f32;3], fov: f32, near: f32, far: f32 }
 struct Scene { textures: Vec<Texture>, meshes: Vec<Mesh>, camera: Option<Camera>, models: usize, bones: usize, animated: usize }
@@ -223,7 +236,7 @@ impl Scene {
         for t in &self.textures {out.extend(t.width.to_le_bytes());out.extend(t.height.to_le_bytes());out.extend(&t.rgba);}
         for m in &self.meshes {
             require(m.vertices.len()<=65536 && m.indices.iter().all(|&i| (i as usize)<m.vertices.len()),"invalid baked indices")?;
-            out.extend(m.texture.to_le_bytes()); out.extend([m.blend,m.depth_write as u8,0,0]);
+            out.extend(m.texture.to_le_bytes()); out.extend([m.blend,m.depth_write as u8,m.depth_always as u8,0]);
             out.extend((m.vertices.len() as u32).to_le_bytes());out.extend((m.indices.len() as u32).to_le_bytes());
             for v in &m.vertices {for f in v.position.into_iter().chain(v.uv) {require(f.is_finite(),"nonfinite baked vertex")?;out.extend(f.to_le_bytes());}out.extend(v.color);}
             for i in &m.indices {out.extend(i.to_le_bytes());}
@@ -248,7 +261,7 @@ impl Coordinator {
         [sx*c*uv[0]-sx*s*uv[1]+offset[0],sy*s*uv[0]+sy*c*uv[1]+offset[1]]
     }
 }
-struct Material { textures: [Option<usize>;3], coords: [Coordinator;3], wraps: [[u32;2];3], tev: TexEnv, direct: bool, lighting: bool, blend: u8, depth_write: bool }
+struct Material { textures: [Option<usize>;3], coords: [Coordinator;3], wraps: [[u32;2];3], tev: TexEnv, direct: bool, lighting: bool, blend: u8, depth_write: bool, depth_always: bool }
 fn material(r: &Reader, at: usize, names: &[String], animation: &[Track]) -> Result<Material> {
     require(r.bytes(at+4,4)?==b"MTOB","bad material")?;
     r.bytes(at,0x2d4)?;
@@ -258,7 +271,8 @@ fn material(r: &Reader, at: usize, names: &[String], animation: &[Track]) -> Res
         require(r.u(shader)?==0x80000001 && r.bytes(shader+4,4)?==b"SHDR" && r.string(r.ptr(shader+24)?)?=="DefaultShader","custom vertex shader")?;
     }
     let depth=r.u(at+0x118)?;
-    require(depth&1!=0 && r.u(at+0x11c)?&0xf0==0x40,"unsupported depth test")?;
+    require(depth&1!=0,"unsupported depth test")?;
+    let depth_always=match (r.u(at+0x11c)?>>4)&7 {1=>true,4=>false,_=>return Err("unsupported depth test".into())};
     require(r.u(at+0x158)?&1==0,"stencil test")?;
     let blend=match r.u(at+0x12c)? {0=>0,1|2=>match r.u(at+0x148)?&0xffffff {0x760000=>1,0x160000=>2,_=>return Err("unsupported blend factors".into())},_=>return Err("logical blend".into())};
     let mut coords=[Coordinator{source:0,mode:0,scale:[1.,1.],rotation:0.,translation:[0.,0.],reflect:false};3];
@@ -334,7 +348,7 @@ fn material(r: &Reader, at: usize, names: &[String], animation: &[Track]) -> Res
     let tev=TexEnv::read(&regs);
     direct &= factors.iter().all(|f|f[0]==1);
     let lighting=tev.reads_lighting() || r.u(at+0x18)?&0x0e!=0;
-    Ok(Material {textures,coords,wraps,tev,direct,lighting,blend,depth_write:depth&2!=0})
+    Ok(Material {textures,coords,wraps,tev,direct,lighting,blend,depth_write:depth&2!=0,depth_always})
 }
 
 // The feet reader handles interleaved geometry. Prove all its accesses and
@@ -348,10 +362,11 @@ fn geometry(r: &Reader, shape: usize) -> Result<(model::Vertices,Vec<model::SubM
     let mut fixed=HashMap::new();
     for &a in &buffers[1..] {
         require(r.u(a)?==0x80000000 && r.u(a+12)?==0x1406,"unsupported constant vertex attribute")?;
-        let usage=r.u(a+4)?;let n=r.u(a+16)? as usize;let scale=r.f(a+20)?;
-        require(n>0 && n<=4 && r.u(a+24)? as usize==n && !matches!(usage,0|7|8),"invalid constant attribute")?;
+        let usage=r.u(a+4)?;let n=r.u(a+16)? as usize;
+        // The scale field (a+20) is zero in every banner seen and the value is used as it is (as SPICA does).
+        require(n>0 && n<=4 && r.u(a+24)? as usize==n && usage!=0,"invalid constant attribute")?;
         let at=r.ptr(a+28)?;let mut values=if usage==3 {[1.;4]} else {[0.;4]};
-        for (i,v) in values.iter_mut().enumerate().take(n) {*v=r.f(at+i*4)?*scale;}
+        for (i,v) in values.iter_mut().enumerate().take(n) {*v=r.f(at+i*4)?;}
         require(fixed.insert(usage,values).is_none(),"duplicate constant attribute")?;
     }
     let b=buffers[0];require(r.u(b)?==0x40000002,"non-interleaved vertices")?;
@@ -471,9 +486,10 @@ fn cgfx_header(bytes: &[u8]) -> Result<usize> {
     Ok(data)
 }
 
+// The common file's textures, then the regional file's, whose names stand in for the common file's.
 type TextureSources<'a, 'b> = [(&'a Reader<'b>, Vec<(String, usize)>)];
 fn find_texture(sources: &TextureSources<'_, '_>, name: &str, visited: &[(usize,usize)]) -> Option<(usize,usize)> {
-    sources.iter().enumerate().flat_map(|(file,(_,entries))| entries.iter().map(move |(n,at)|(file,n,*at)))
+    sources.iter().enumerate().rev().flat_map(|(file,(_,entries))| entries.iter().map(move |(n,at)|(file,n,*at)))
         .find(|(file,n,at)| *n==name && !visited.contains(&(*file,*at))).map(|(file,_,at)|(file,at))
 }
 fn resolve_texture(sources: &TextureSources<'_, '_>, file: usize, at: usize, visited: &mut Vec<(usize,usize)>) -> Result<Texture> {
@@ -517,11 +533,6 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
     }
     require(sources.iter().all(|(_,e)|e.len()<=64),"too many textures")?;
     let mut textures=vec![];let mut names=vec![];let mut budget=16usize;
-    for (name,at) in &sources[0].1 {
-        let t=resolve_texture(&sources,0,*at,&mut vec![])?;
-        budget+=8+t.rgba.len();require(budget<=LIMIT,"textures exceed 8 MiB")?;
-        names.push(name.clone());textures.push(t);
-    }
     // Mapper references may name a regional texture without a common dictionary entry.
     for (_,entries) in &sources {
         for (name,_) in entries {
@@ -551,7 +562,7 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
     if !skipped.is_empty() {log::warn!("Banner material animation: skipped {}; keeping rest values",skipped.join(", "));}
     let visibility_anims=r.dict(data+8+11*8)?;
     let visible=visibility(&r,visibility_anims.first().map(|(_,a)|*a))?;
-    // The banner's own models, then those of its first regional CGFX (its first language in CBMD order), which hold
+    // The banner's own models, then those of its regional CGFX, which hold
     // the parts drawn per language, such as the logo's text. The animations read above are the common file's and
     // address it, so they apply to its models only; regional models stay at rest.
     let none=HashMap::new();
@@ -579,10 +590,7 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
                 r.bytes(b,0xe0)?;
                 let billboard=r.u(b+0xd4)?;
                 require(billboard<=6,"unknown billboard mode")?;
-                // Segment compensation and nonstandard scaling need a different
-                // hierarchy evaluation; do not silently treat them as ordinary SRT.
-                require(r.u(b+4)?&0x20==0,"segment scale compensation")?;
-                sorted.push((r.u(b+8)?,Bone{name,parent:r.u(b+12)? as i32,scale:r.floats(b+0x20)?,rotation:r.floats(b+0x2c)?,translation:r.floats(b+0x38)?,inverse:r.matrix(b+0xa4)?,billboard:billboard!=0}));
+                sorted.push((r.u(b+8)?,Bone{name,parent:r.u(b+12)? as i32,scale:r.floats(b+0x20)?,rotation:r.floats(b+0x2c)?,translation:r.floats(b+0x38)?,inverse:r.matrix(b+0xa4)?,billboard,compensate:r.u(b+4)?&0x20!=0}));
             }
             sorted.sort_by_key(|(id,_)|*id);
             for (i,(id,b)) in sorted.into_iter().enumerate() {require(id as usize==i,"noncontiguous bone ids")?;bones.push(b);}
@@ -610,15 +618,18 @@ fn read_scene(bytes: &[u8], regional: &[Vec<u8>]) -> Result<Scene> {
             let shape=*shapes.get(r.u(me+0x18)? as usize).ok_or("shape index")?;
             let offset:[f32;3]=r.floats(shape+0x20)?;
             let (v,subs,modes,fixed)=geometry(&r,shape)?;
+            // a shape all on one palette slot names it, and its weight, once: as constant attributes
+            let constant_bones=[fixed.get(&7).map_or(0,|slots|slots[0] as i64)];
+            let constant_weights=fixed.get(&8).map(|weights|[weights[0] as f64]);
             for (sub,mode) in subs.into_iter().zip(modes) {
                 if sub.triangles.is_empty() {continue;}
-                let mut mesh=Mesh{texture:-1,blend:mat.blend,depth_write:mat.depth_write,vertices:vec![],indices:vec![],order:(r.u(m+0xdc)?,(flags>>8) as u8)};
+                let mut mesh=Mesh{texture:-1,blend:mat.blend,depth_write:mat.depth_write,depth_always:mat.depth_always,vertices:vec![],indices:vec![],order:(r.u(m+0xdc)?,(flags>>8) as u8)};
                 let mut remap=HashMap::new();let mut colors=vec![];let mut uvs=vec![];
                 for source in sub.triangles.into_iter().flatten() {
                     let index=if let Some(&index)=remap.get(&source) {index} else {
                         let p=std::array::from_fn(|k| v.position[source][k] as f32+offset[k]);
-                        let indices=v.bones.as_ref().map(|x|x[source].as_slice()).unwrap_or(&[0]);
-                        let weights=v.weights.as_ref().map(|x|x[source].as_slice());
+                        let indices=v.bones.as_ref().map(|x|x[source].as_slice()).unwrap_or(&constant_bones);
+                        let weights=v.weights.as_ref().map(|x|x[source].as_slice()).or(constant_weights.as_ref().map(|w|w.as_slice()));
                         let skin=if sub.palette.is_empty() {require(mode==0,"skinned shape without palette")?;transform} else {skin_matrix(indices,weights,&sub.palette,mode,&pose,&bones)?};
                         let p=point(skin,p);
                         require(p.iter().all(|f|f.is_finite() && f.abs()<1e6),"unbounded vertex position")?;
@@ -880,7 +891,7 @@ mod tests {
     }
 
     fn bone(name:&str,parent:i32,translation:[f32;3]) -> Bone {
-        Bone{name:name.into(),parent,translation,scale:[1.;3],rotation:[0.;3],inverse:IDENTITY,billboard:false}
+        Bone{name:name.into(),parent,translation,scale:[1.;3],rotation:[0.;3],inverse:IDENTITY,billboard:0,compensate:false}
     }
     #[test]
     fn banner_hierarchy_rigid_and_smooth_skinning() {
@@ -891,7 +902,12 @@ mod tests {
         bones[0].inverse=srt([1.;3],[0.;3],[-3.,-2.,0.]);bones[1].inverse=srt([1.;3],[0.;3],[-3.,0.,0.]);
         assert_eq!(skinned([1.,2.,3.],&[0,1],Some(&[0.25,0.75]),&[0,1],2,&pose,&bones).unwrap(),[1.,2.,3.]);
         assert!(skinned([0.;3],&[2],None,&[0],1,&pose,&bones).is_err());
+        bones[0].compensate=true;assert!(world_pose(&bones, IDENTITY).is_ok());
+        bones[1].scale=[2.;3];assert!(world_pose(&bones, IDENTITY).is_err());
         bones[1].parent=0;assert!(world_pose(&bones, IDENTITY).is_err());
+        let mut logo=bone("logo",-1,[1.,0.,0.]);logo.rotation=[0.5,0.5,std::f32::consts::FRAC_PI_2];
+        let up=|mode| {let mut b=logo.clone();b.billboard=mode;point(world_pose(&[b], IDENTITY).unwrap()[0],[0.,1.,0.]).map(f32::round)};
+        assert_eq!(up(1),[1.,1.,0.]);assert_eq!(up(4),[0.,0.,0.]);
     }
 
     #[test]
@@ -903,9 +919,34 @@ mod tests {
         b.u(track+16,9);assert!(skeletal_pose(&Reader(Blob(&b.bytes)),a,&rest).is_err());
         let curve=b.alloc(20);b.f(curve+4,10.);b.u(curve+12,2);b.f(curve+16,0.25);
         assert_eq!(frame_zero(&Reader(Blob(&b.bytes)),curve).unwrap(),0.25);
+        // Ultra Moon's shine: two segments, the first from frame 70, held until then unless it repeats
+        let late=b.alloc(24);b.f(late,70.);b.f(late+4,110.);b.u(late+16,2);let segment=b.alloc(28);b.ptr(late+20,segment);
+        b.f(segment,70.);b.f(segment+4,110.);b.u(segment+8,6<<5);b.u(segment+12,1);b.f(segment+24,0.5);
+        assert_eq!(frame_zero(&Reader(Blob(&b.bytes)),late).unwrap(),0.5);
+        b.u(late+8,1);assert!(frame_zero(&Reader(Blob(&b.bytes)),late).is_err());
+        b.u(late+8,0);b.f(late,-1.);assert!(frame_zero(&Reader(Blob(&b.bytes)),late).is_err());
         let v=b.alloc(40);b.magic(v,b"CANM");b.u(v+4,0x07000000);
         let t=b.alloc(16);b.u(t+8,2);let c=b.alloc(16);b.ptr(t+12,c);b.f(c+4,2.);let bits=b.alloc(4);b.ptr(c+12,bits);b.u(bits,1);b.dict(v+24,"node",t);
         assert_eq!(visibility(&Reader(Blob(&b.bytes)),Some(v)).unwrap().get("node"),Some(&true));
+    }
+
+    #[test]
+    fn banner_regional_texture_stands_in_for_the_common_one() {
+        let (common,_)=triangle_cgfx();let mut region=common.clone();
+        let r=Reader(Blob(&common));let image=r.ptr(r.dict(36).unwrap()[0].1+0x38).unwrap();let texels=r.ptr(image+12).unwrap();
+        region[texels..texels+256].fill(0x80);
+        let alone=read_scene(&common, &[]).unwrap();let both=read_scene(&common, &[region.clone()]).unwrap();
+        assert_eq!(both.textures[0].rgba,read_scene(&region, &[]).unwrap().textures[0].rgba);
+        assert_ne!(both.textures[0].rgba,alone.textures[0].rgba);
+    }
+
+    #[test]
+    fn banner_keeps_a_test_that_always_passes() {
+        let (mut bytes,_)=triangle_cgfx();
+        let r=Reader(Blob(&bytes));let m=r.dict(28).unwrap()[0].1;let mat=r.dict(m+0xbc).unwrap()[0].1;
+        bytes[mat+0x11c]=0x11;
+        assert_eq!(&read_scene(&bytes, &[]).unwrap().encode().unwrap()[284..288],&[0,1,1,0]);
+        bytes[mat+0x11c]=0x21;assert!(read_scene(&bytes, &[]).is_err());
     }
 
     #[test]
@@ -985,7 +1026,7 @@ mod tests {
                 if let Some(c)=&scene.camera {require(p.iter().all(|v|v[2]>=c.near && v[2]<=c.far),"preview triangle crosses camera clipping planes")?;}
                 raster_triangle(p.map(|p|[p[0],p[1]]),width,height,&mut work,|pixel,w| {
                     let sum=(0..3).map(|j|w[j]*p[j][3]).sum::<f32>();let w=std::array::from_fn::<_,3,_>(|j|w[j]*p[j][3]/sum);
-                    let z=(0..3).map(|j|p[j][2]*w[j]).sum::<f32>();if z>depth[pixel] {return Ok(());}
+                    let z=(0..3).map(|j|p[j][2]*w[j]).sum::<f32>();if z>depth[pixel] && !mesh.depth_always {return Ok(());}
                     let uv=std::array::from_fn(|k|(0..3).map(|j|mesh.vertices[ix[j]].uv[k]*w[j]).sum());
                     let tex=if mesh.texture<0 {[1.;4]} else {sample(&scene.textures[mesh.texture as usize],uv,[0;2])};
                     let src: [f32;4]=std::array::from_fn(|k|tex[k]*(0..3).map(|j|mesh.vertices[ix[j]].color[k] as f32/255.*w[j]).sum::<f32>());
@@ -1012,7 +1053,7 @@ mod tests {
         if let Some(out)=&out {std::fs::create_dir_all(out).unwrap();}
         for path in paths.split(';') {
             let title=match zakuro_fs::Title::load(std::path::Path::new(path)) {Ok(t)=>t,Err(e)=>{eprintln!("{path}: UNREADABLE: {e}");continue;}};
-            let graphics=crate::cart_art::cbmd_graphics(title.exefs_file("banner").unwrap()).unwrap();
+            let graphics=crate::cart_art::cbmd_graphics(title.exefs_file("banner").unwrap(),title.exefs_file("icon").and_then(zakuro_fs::smdh::Smdh::parse).unwrap().regions).unwrap();
             let bytes=&graphics[0];
             let stem=std::path::Path::new(path).file_stem().unwrap().to_string_lossy();
             let r=Reader(Blob(&bytes));let data=r.0.u16(6) as usize;

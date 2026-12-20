@@ -29,7 +29,7 @@ final class CartArt {
      * Written once the art is read by this version: its icon, banner picture and, when the banner can be baked, its 3D
      * model (BannerView). Art read by an older version has no marker and is read again, so its model is made.
      */
-    private static final String READ_MARK = "read-4";
+    private static final String READ_MARK = "read-5";
     private static final String MODEL_FILE = "banner_model.bin";
 
     static File folder(Context c, String id) { return new File(c.getFilesDir(), "emblem/art/" + id); }

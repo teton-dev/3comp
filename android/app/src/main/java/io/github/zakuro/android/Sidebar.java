@@ -64,7 +64,8 @@ final class Sidebar {
     }
 
     /** The settings that take effect at once. */
-    private static final List<String> LIVE = java.util.Arrays.asList("device_hud", "show_clock", "show_battery", "show_fps", "fast_forward_max", "fast_forward_mode", "layout", "popup_size", "popup_place", "pip_size", "pip_place", "touch_controls", "touch_auto_hide", "touch_screen_button", "show_pause_button", "half_res_bottom", "button_mapping", "left_stick", "right_stick", "deadzone", "cursor_speed", "mute", "volume", "skip_cutscenes");
+    private static final List<String> LIVE = java.util.Arrays.asList("device_hud", "show_clock", "show_battery", "show_fps", "orientation", "fast_forward_max", "fast_forward_mode", "layout", "popup_size", "popup_place", "pip_size", "pip_place", "touch_controls", "touch_auto_hide", "touch_screen_button", "show_pause_button", "half_res_bottom", "button_mapping", "left_stick", "right_stick", "deadzone", "cursor_speed", "mute", "volume", "skip_cutscenes",
+            "motion_enabled", "gyro_sensitivity", "gyro_invert_x", "gyro_invert_y", "gyro_invert_z", "stick_motion", "stick_motion_sensitivity", "stick_motion_gate", "tilt_button", "reverse_tilt_x", "reverse_tilt_y");
     /** The sizes offered for the One screen popup and Picture in picture, in percent (settings.rs POPUP_SIZES, PICTURE_SIZES). */
     private static final int[] POPUP_SIZES = {50, 60, 75, 90, 100}, PICTURE_SIZES = {25, 30, 35, 45, 60};
     /** After a setting, or a section's title, whose change waits for Apply and restart. */
@@ -531,8 +532,8 @@ final class Sidebar {
         screens = column();
         main.addView(screens);
         fillScreens();
-        if (GameSettings.hasSecondDisplay(game))
-            main.addView(check("Bottom screen on the second display" + AFTER_RESTART, s.flag("dual_display"), on -> { s.values.put("dual_display", on); save(); }));
+        if (!GameSettings.hasSecondDisplay(game)) main.addView(choiceRow(GameSettings.setting("orientation").label, "orientation"));
+        else main.addView(check("Bottom screen on the second display" + AFTER_RESTART, s.flag("dual_display"), on -> { s.values.put("dual_display", on); save(); }));
         main.addView(divider());
         main.addView(label("Touch controls"));
         main.addView(check("On-screen controls", s.flag("touch_controls"), on -> touchSwitch("touch_controls", on)));
@@ -557,6 +558,9 @@ final class Sidebar {
         main.addView(numberRow("Touch cursor speed", "cursor_speed", GameSettings.CURSOR_SPEEDS, GameSettings.CURSOR_SPEED_NAMES));
         // Gen 7 Pokemon: Start jumps a cutscene to its end (oras-mods' overrides-gen7-skip)
         if (EmblemGames.isGen7(id)) main.addView(check("Skip cutscenes with Start", s.flag("skip_cutscenes"), on -> { s.values.put("skip_cutscenes", on); controlsChanged(); }));
+        main.addView(divider());
+
+        addMotion();
         main.addView(divider());
 
         // fast forward (the triggers, or the on-screen button): live
@@ -697,6 +701,42 @@ final class Sidebar {
         TextView note = text(LosslessImport.state(game.getFilesDir()) + " " + LosslessImport.HINTS, 12, look.muted);
         note.setPadding(px(20), px(4), px(20), px(12)); // in line with the section's title
         frameGeneration.addView(note);
+    }
+
+    /** The handheld's own gyro and accelerometer, and the right stick in their place: live. */
+    private void addMotion() {
+        main.addView(label("Motion"));
+        main.addView(liveCheck("motion_enabled"));
+        main.addView(sensitivityRow("gyro_sensitivity"));
+        for (String key : new String[] {"gyro_invert_x", "gyro_invert_y", "gyro_invert_z"}) main.addView(liveCheck(key));
+        TextView note = text(GameSettings.MOTION_NOTE, 12, look.muted);
+        note.setPadding(px(20), px(4), px(20), px(4));
+        main.addView(note);
+
+        LinearLayout stick = column();
+        stick.addView(sensitivityRow("stick_motion_sensitivity"));
+        Button gate = choiceRow(GameSettings.setting("tilt_button").label, "tilt_button");
+        stick.addView(switchOver("stick_motion_gate", gate));
+        stick.addView(gate);
+        for (String key : new String[] {"reverse_tilt_x", "reverse_tilt_y"}) stick.addView(liveCheck(key));
+        main.addView(switchOver("stick_motion", stick));
+        main.addView(stick);
+    }
+
+    /** A live switch under the setting's own name. */
+    private CheckBox liveCheck(String key) { return check(GameSettings.setting(key).label, s.flag(key), on -> live(key, on)); }
+
+    /** A live switch whose own settings show only while it is on. */
+    private CheckBox switchOver(String key, View shown) {
+        shown.setVisibility(s.flag(key) ? View.VISIBLE : View.GONE);
+        return check(GameSettings.setting(key).label, s.flag(key), on -> {
+            live(key, on);
+            shown.setVisibility(on ? View.VISIBLE : View.GONE);
+        });
+    }
+
+    private Button sensitivityRow(String key) {
+        return numberRow(GameSettings.setting(key).label, key, GameSettings.MOTION_SENSITIVITIES, GameSettings.MOTION_SENSITIVITY_NAMES);
     }
 
     /** A row that chooses a number setting among choices, shown by names (a value set elsewhere shows as it is). */

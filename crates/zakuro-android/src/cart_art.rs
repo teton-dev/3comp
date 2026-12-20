@@ -50,10 +50,18 @@ pub fn cbmd_common(cbmd: &[u8]) -> Option<&[u8]> {
     cbmd.get(at..).filter(|rest| !rest.is_empty())
 }
 
-/// Common CGFX followed by distinct regional/language CGFXs, in CBMD order.
+/// The CBMD's CGFX for a console in the game's own region, in English but for Japan: after the common one come one for
+/// each language of Europe (English first), Japan's, then one for each language of the USA (English first).
+fn cbmd_language(regions: u32) -> Option<usize> {
+    use zakuro_fs::smdh::{REGION_EUROPE, REGION_JAPAN, REGION_USA};
+    [(REGION_USA, 10), (REGION_EUROPE, 1), (REGION_JAPAN, 9)].into_iter().find(|(region, _)| regions & region != 0).map(|(_, slot)| slot)
+}
+
+/// Common CGFX, followed by the one that replaces parts of it for the game's region (Smdh::regions) where there is one.
+/// Without one the common file is in that language already: Pokemon Moon has one for every language but English.
 /// Bound compressed slices and declared expansion before calling the shared LZ reader.
 /// CBMD has fourteen CGFX offsets at 0x08..0x40 and a sound offset at 0x84.
-pub(crate) fn cbmd_graphics(cbmd: &[u8]) -> Result<Vec<Vec<u8>>, String> {
+pub(crate) fn cbmd_graphics(cbmd: &[u8], regions: u32) -> Result<Vec<Vec<u8>>, String> {
     const LIMIT: usize = 8 * 1024 * 1024;
     let invalid = || "invalid CBMD graphics table".to_owned();
     if cbmd.get(..4) != Some(b"CBMD") || cbmd.len() < 0x88 { return Err(invalid()); }
@@ -66,9 +74,13 @@ pub(crate) fn cbmd_graphics(cbmd: &[u8]) -> Result<Vec<Vec<u8>>, String> {
     }
     let sound = u32_at(cbmd, 0x84).ok_or_else(invalid)? as usize;
     if sound != 0 && (sound >= cbmd.len() || offsets.iter().any(|&at| at >= sound)) { return Err(invalid()); }
+    let mut wanted = vec![u32_at(cbmd, 8).ok_or_else(invalid)? as usize];
+    if let Some(at) = cbmd_language(regions).and_then(|slot| u32_at(cbmd, 8 + slot * 4)).map(|at| at as usize) {
+        if at != 0 && !wanted.contains(&at) { wanted.push(at); }
+    }
     let mut total = 0usize;
     let mut graphics = Vec::new();
-    for &at in &offsets {
+    for &at in &wanted {
         let end = offsets.iter().copied().filter(|&next| next > at)
             .chain((sound != 0).then_some(sound)).min().unwrap_or(cbmd.len());
         let packed = &cbmd[at..end];
@@ -179,7 +191,7 @@ pub fn picture(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
             Some(picture(chosen.width, chosen.height, &decode(chosen)?))
         })();
         let baked = title.exefs_file("banner").and_then(|cbmd| {
-            match cbmd_graphics(cbmd) {
+            match cbmd_graphics(cbmd, smdh.regions) {
                 Ok(graphics) => crate::banner_model::bake(&graphics[0], &graphics[1..]),
                 Err(error) => { log::warn!("Banner model fallback: {error}"); None }
             }

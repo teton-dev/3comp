@@ -422,6 +422,17 @@ impl Advanced {
         self.right_stick = from.right_stick;
         self.deadzone = from.deadzone;
         self.cursor_speed = from.cursor_speed;
+        self.motion_enabled = from.motion_enabled;
+        self.gyro_sensitivity = from.gyro_sensitivity;
+        self.gyro_invert_x = from.gyro_invert_x;
+        self.gyro_invert_y = from.gyro_invert_y;
+        self.gyro_invert_z = from.gyro_invert_z;
+        self.stick_motion = from.stick_motion;
+        self.stick_motion_sensitivity = from.stick_motion_sensitivity;
+        self.stick_motion_gate = from.stick_motion_gate;
+        self.tilt_button = from.tilt_button;
+        self.reverse_tilt_x = from.reverse_tilt_x;
+        self.reverse_tilt_y = from.reverse_tilt_y;
         self.volume = from.volume;
         self.mute = from.mute;
         self.show_fps = from.show_fps;
@@ -562,7 +573,10 @@ mod tests {
         let mut running = Advanced::default();
         let menu = Advanced::parse(
             r#"{"controller_bindings":{"106":"quick_save"},"left_stick":"dpad","right_stick":"cursor","deadzone":0.3,
-                "cursor_speed":2.0,"volume":0.5,"mute":true,"show_fps":true,"audio_queue_managed":false,"new_3ds":true}"#,
+                "cursor_speed":2.0,"volume":0.5,"mute":true,"show_fps":true,"audio_queue_managed":false,"new_3ds":true,
+                "motion_enabled":false,"gyro_sensitivity":2.0,"gyro_invert_x":true,"gyro_invert_y":true,"gyro_invert_z":true,
+                "stick_motion":true,"stick_motion_sensitivity":3.0,"stick_motion_gate":false,"tilt_button":"r2",
+                "reverse_tilt_x":true,"reverse_tilt_y":true}"#,
         )
         .unwrap();
         running.take_live(menu);
@@ -570,6 +584,9 @@ mod tests {
         assert_eq!((running.left_stick, running.right_stick), (LeftStick::Dpad, RightStick::Cursor));
         assert_eq!((running.deadzone, running.cursor_speed, running.volume), (0.3, 2.0, 0.5));
         assert!(running.mute && running.show_fps);
+        assert_eq!((running.gyro_sensitivity, running.stick_motion_sensitivity, running.tilt_button), (2.0, 3.0, TiltButton::R2));
+        assert!(!running.motion_enabled && running.gyro_invert_x && running.gyro_invert_y && running.gyro_invert_z);
+        assert!(running.stick_motion && !running.stick_motion_gate && running.reverse_tilt_x && running.reverse_tilt_y);
         // these are read as the game starts
         assert!(running.audio_queue_managed && !running.new_3ds);
     }

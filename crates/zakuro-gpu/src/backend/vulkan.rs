@@ -588,8 +588,11 @@ impl VulkanPresenter {
         .map_err(vk_fail("querying surface capabilities"))?;
 
         // a current extent of u32::MAX means the surface takes its size from
-        // the swapchain rather than the other way round.
-        let extent = if capabilities.current_extent.width == u32::MAX {
+        // the swapchain rather than the other way round. Android still reports
+        // the size the last swapchain had when the window has just turned, and
+        // nothing says so later (a rotated window ignores suboptimal), so there
+        // the window's own size is taken.
+        let extent = if capabilities.current_extent.width == u32::MAX || cfg!(target_os = "android") {
             vk::Extent2D {
                 width: self.window.0.clamp(
                     capabilities.min_image_extent.width,

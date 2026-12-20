@@ -2,7 +2,7 @@
      io.github.zakuro.android, so the native bridge's JNI names are shared). The package name stays io.github.exaltds so
      that installs of ExaltDS update in place with their saves. The launcher is the game picker, which starts straight into
      the game when only one is set up; the sidebar holds the rest. -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.exaltds" android:versionCode="15" android:versionName="1.3.0">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" package="io.github.exaltds" android:versionCode="16" android:versionName="1.3.1">
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="35" />
     <!-- update checks against GitHub and opt-in diagnostics; installing an update the player accepted -->
     <uses-permission android:name="android.permission.INTERNET" />

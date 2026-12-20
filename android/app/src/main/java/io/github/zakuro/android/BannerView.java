@@ -24,7 +24,7 @@ import javax.microedition.khronos.opengles.GL10;
  * The chosen game's HOME Menu banner as the 3DS shows it above its icons: the game's own 3D banner model, posed and
  * turning gently from side to side, drawn in the top view's space over the game's art. The model comes baked at setup
  * (CartArt, crates/zakuro-android/src/banner_model.rs: the BNR1 format, documented there): textures, then meshes in
- * draw order, each with its texture, blend mode and whether it writes depth. The banner's own animations are not
+ * draw order, each with its texture, blend mode and depth state. The banner's own animations are not
  * played. A game whose banner could not be baked has no model; the top view shows its flat banner picture instead.
  *
  * <p>A see-through GL surface over the window (nothing may be drawn over it: the top view hides it while a window is
@@ -85,7 +85,7 @@ final class BannerView extends GLSurfaceView implements GLSurfaceView.Renderer {
 
     private static final class Mesh {
         int texture, blend, indexCount;
-        boolean depthWrite;
+        boolean depthWrite, depthAlways;
         ByteBuffer vertices, uv, color, indices;
     }
 
@@ -150,7 +150,8 @@ final class BannerView extends GLSurfaceView implements GLSurfaceView.Renderer {
             mesh.texture = b.getInt();
             mesh.blend = b.get();
             mesh.depthWrite = b.get() != 0;
-            b.getShort();
+            mesh.depthAlways = b.get() != 0;
+            b.get();
             int vertexCount = b.getInt();
             mesh.indexCount = b.getInt();
             if (mesh.texture < -1 || mesh.texture >= textureCount || mesh.blend < BLEND_OPAQUE || mesh.blend > BLEND_ADD
@@ -300,9 +301,6 @@ final class BannerView extends GLSurfaceView implements GLSurfaceView.Renderer {
         GLES20.glTexImage2D(GLES20.GL_TEXTURE_2D, 0, GLES20.GL_RGBA, 1, 1, 0, GLES20.GL_RGBA, GLES20.GL_UNSIGNED_BYTE, white);
         filter();
         GLES20.glDisable(GLES20.GL_CULL_FACE);
-        // the banners' materials ask for LESS, but coplanar layers (Awakening's dark logo backing, then its face)
-        // need a later layer to win a tie. An approximation: TODO(unknown): how the 3DS orders such layers
-        GLES20.glDepthFunc(GLES20.GL_LEQUAL);
     }
 
     @Override
@@ -358,6 +356,9 @@ final class BannerView extends GLSurfaceView implements GLSurfaceView.Renderer {
             if (mesh.indexCount == 0) continue;
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, mesh.texture < 0 ? whiteTexture : textureIds[mesh.texture]);
             GLES20.glDepthMask(mesh.depthWrite);
+            // the banners' other materials ask for LESS, but coplanar layers (Awakening's dark logo backing, then its
+            // face) need a later layer to win a tie. An approximation: TODO(unknown): how the 3DS orders such layers
+            GLES20.glDepthFunc(mesh.depthAlways ? GLES20.GL_ALWAYS : GLES20.GL_LEQUAL);
             GLES20.glUniform1f(opaque, mesh.blend == BLEND_OPAQUE ? 1f : 0f);
             if (mesh.blend == BLEND_OPAQUE) GLES20.glDisable(GLES20.GL_BLEND);
             else {

@@ -9,9 +9,15 @@ pub struct Smdh {
     /// the long title (the full name, "The Legend of Zelda: A Link Between Worlds"), else the short one.
     pub name: String,
     pub publisher: String,
+    /// the console regions it runs on, one bit each (REGION_USA and the others here).
+    pub regions: u32,
     /// RGBA, ICON_SIZE square.
     pub icon: Vec<u8>,
 }
+
+pub const REGION_JAPAN: u32 = 1;
+pub const REGION_USA: u32 = 1 << 1;
+pub const REGION_EUROPE: u32 = 1 << 2;
 
 impl Smdh {
     /// where the titles start, 16 of them, one per language.
@@ -19,6 +25,8 @@ impl Smdh {
     const TITLE_SIZE: usize = 0x200;
     /// English, which comes second.
     const ENGLISH: usize = 1;
+    /// the region lockout, in the application settings after the titles.
+    const REGIONS: usize = 0x2018;
     /// the 48 pixel icon, RGB565 in 8 by 8 tiles.
     const LARGE_ICON: usize = 0x24C0;
 
@@ -39,7 +47,8 @@ impl Smdh {
             .map(title)
             .find(|(name, _)| !name.is_empty())
             .unwrap_or_default();
-        Some(Smdh { name, publisher, icon: decode_icon(&data[Self::LARGE_ICON..]) })
+        let regions = u32::from_le_bytes(data[Self::REGIONS..Self::REGIONS + 4].try_into().ok()?);
+        Some(Smdh { name, publisher, regions, icon: decode_icon(&data[Self::LARGE_ICON..]) })
     }
 }
 
@@ -96,9 +105,11 @@ mod tests {
         put(&mut data, 0x08, "ポケモン");
         put(&mut data, 0x208, "Pokémon\nAlpha Sapphire");
         put(&mut data, 0x208 + 0x180, "Nintendo");
+        data[0x2018] = REGION_USA as u8;
         let smdh = Smdh::parse(&data).unwrap();
         assert_eq!(smdh.name, "Pokémon Alpha Sapphire");
         assert_eq!(smdh.publisher, "Nintendo");
+        assert_eq!(smdh.regions, REGION_USA);
     }
 
     #[test]

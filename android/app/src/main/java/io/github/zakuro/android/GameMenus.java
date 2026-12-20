@@ -194,8 +194,13 @@ final class GameMenus {
         }
         if (textures) out.setting("HD textures", onOff(s.textures), () -> setting(id, t -> t.textures = !t.textures));
 
+        if (!GameSettings.hasSecondDisplay(c)) {
+            out.heading("Screens", "picker/icon_options.png");
+            choice(out, id, s, GameSettings.setting("orientation").label, "orientation");
+        }
         fillOverlays(out, id, s);
         fillControls(out, id, s);
+        fillMotion(out, id, s);
         fillAudio(out, id, s);
 
         // lsfg-vk with the player's own Lossless.dll (LosslessImport); the game reads these as it starts
@@ -276,6 +281,25 @@ final class GameMenus {
         number(out, id, s, "Touch cursor speed", "cursor_speed", GameSettings.CURSOR_SPEEDS, GameSettings.CURSOR_SPEED_NAMES);
     }
 
+    /** The handheld's own gyro and accelerometer, and the right stick in their place. */
+    private void fillMotion(Lines out, String id, GameSettings s) {
+        out.heading("Motion", "picker/icon_console.png");
+        flag(out, id, s, "motion_enabled");
+        sensitivity(out, id, s, "gyro_sensitivity");
+        for (String key : new String[] {"gyro_invert_x", "gyro_invert_y", "gyro_invert_z"}) flag(out, id, s, key);
+        out.say(GameSettings.MOTION_NOTE);
+        flag(out, id, s, "stick_motion");
+        if (!s.flag("stick_motion")) return;
+        sensitivity(out, id, s, "stick_motion_sensitivity");
+        flag(out, id, s, "stick_motion_gate");
+        if (s.flag("stick_motion_gate")) choice(out, id, s, GameSettings.setting("tilt_button").label, "tilt_button");
+        for (String key : new String[] {"reverse_tilt_x", "reverse_tilt_y"}) flag(out, id, s, key);
+    }
+
+    private void sensitivity(Lines out, String id, GameSettings s, String key) {
+        number(out, id, s, GameSettings.setting(key).label, key, GameSettings.MOTION_SENSITIVITIES, GameSettings.MOTION_SENSITIVITY_NAMES);
+    }
+
     private void fillAudio(Lines out, String id, GameSettings s) {
         out.heading("Audio", "picker/icon_options.png");
         flag(out, id, s, "Mute game audio", "mute");
@@ -320,6 +344,9 @@ final class GameMenus {
     private void flag(Lines out, String id, GameSettings s, String label, String key) {
         out.setting(label, onOff(s.flag(key)), () -> setting(id, t -> t.values.put(key, !t.flag(key))));
     }
+
+    /** An On/Off line under the setting's own name. */
+    private void flag(Lines out, String id, GameSettings s, String key) { flag(out, id, s, GameSettings.setting(key).label, key); }
 
     /** A line that steps a setting through its own choices. */
     private void choice(Lines out, String id, GameSettings s, String label, String key) {

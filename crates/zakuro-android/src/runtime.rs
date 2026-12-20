@@ -801,7 +801,14 @@ pub fn run(app: &AndroidApp) -> Result<Ended, String> {
                 MainEvent::InputAvailable => input.read(app, surface.as_ref(), &settings, paused),
                 MainEvent::RedrawNeeded { .. } => {
                     if let (Some(s), Some(system)) = (&mut surface, &mut system) {
-                        if let Err(e) = s.present(system, (settings.right_stick == RightStick::Cursor).then_some(input.cursor), Repeats::Show) {
+                        let cursor = (settings.right_stick == RightStick::Cursor).then_some(input.cursor);
+                        let mut shown = s.present(system, cursor, Repeats::Show);
+                        // a window that has turned takes the first present to rebuild the swapchain, and
+                        // while the game is paused no other one comes to draw the picture
+                        if matches!(shown, Err(PresentError::OutOfDate)) {
+                            shown = s.present(system, cursor, Repeats::Show);
+                        }
+                        if let Err(e) = shown {
                             if !matches!(e, PresentError::OutOfDate) {
                                 failure = Some(e.to_string());
                             }
