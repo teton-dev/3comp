@@ -77,15 +77,26 @@ impl ShaderUnit {
 /// times four plus the component for each, or MISSING or ZERO as
 /// hardware.rs has them.
 pub(crate) fn translate(program: &Program, entry_point: u32, semantics: &[u32; SEMANTICS]) -> Result<String, String> {
+    translate_native(program, entry_point, semantics, false)
+}
+
+/// like [`translate`], optionally emitting native `in` attributes for
+/// hardware vertex fetch (with transparent SSBO fallback when `attributes[r].w == 0`).
+pub(crate) fn translate_native(
+    program: &Program,
+    entry_point: u32,
+    semantics: &[u32; SEMANTICS],
+    native_inputs: bool,
+) -> Result<String, String> {
     let source = match structure(&program.ops, entry_point) {
-        Ok(structure) => Translator::structured(program, entry_point).shader(semantics, Some(&structure)),
+        Ok(structure) => Translator::structured(program, entry_point).shader(semantics, Some(&structure), native_inputs),
         Err(_) => {
             let translator = Translator::new(program, entry_point)?;
             let length: usize = translator.runs.values().map(|run| run.length() as usize).sum();
             if length > LONGEST {
                 return Err(format!("{length} reachable instructions, more than {LONGEST}"));
             }
-            translator.shader(semantics, None)
+            translator.shader(semantics, None, native_inputs)
         }
     };
     if source.len() > LARGEST {
@@ -196,7 +207,7 @@ impl<'a> Translator<'a> {
 
     /// the shader, printing the structure given, or else the runs, through
     /// the dispatch where they have flow.
-    fn shader(mut self, semantics: &[u32; SEMANTICS], structure: Option<&Structure>) -> String {
+    fn shader(mut self, semantics: &[u32; SEMANTICS], structure: Option<&Structure>, native_inputs: bool) -> String {
         let dispatches = structure.is_none() && self.flows();
         let (mut run, mut functions) = (String::new(), String::new());
         let mut finishes = false;
@@ -226,6 +237,11 @@ impl<'a> Translator<'a> {
 
         let mut out = String::with_capacity(run.len() + functions.len() + 8192);
         out.push_str(HEADER);
+        if native_inputs {
+            for register in (0..16).filter(|register| self.read & (1 << register) != 0) {
+                let _ = writeln!(out, "layout(location = {register}) in vec4 in_v{register};");
+            }
+        }
         // the registers, globals the subroutines' functions share
         let declare = |out: &mut String, prefix: char, used: u16| {
             let names: Vec<String> = (0..16).filter(|r| used & (1 << r) != 0).map(|r| format!("{prefix}{r}")).collect();
@@ -256,7 +272,11 @@ impl<'a> Translator<'a> {
         // the inputs the code reads, each worked out once from the arrays
         // the way the draw's attributes say
         for register in (0..16).filter(|register| self.read & (1 << register) != 0) {
-            let _ = writeln!(out, "    v{register} = input_register({register}u);");
+            if native_inputs {
+                let _ = writeln!(out, "    v{register} = load_v(in_v{register}, {register}u);");
+            } else {
+                let _ = writeln!(out, "    v{register} = input_register({register}u);");
+            }
         }
         for register in (0..16).filter(|register| self.temps & (1 << register) != 0) {
             let _ = writeln!(out, "    t{register} = vec4(0.0, 0.0, 0.0, 1.0);");
@@ -1385,6 +1405,25 @@ vec4 input_register(uint r) {
     }
     if (count > 3u) {
         value.w = component(at + 3u * size, type);
+    }
+    return value;
+}
+
+vec4 load_v(vec4 fetched, uint r) {
+    uint count = attributes[r].w;
+    if (count == 0u) {
+        return input_register(r);
+    }
+    vec4 value = defaults[r];
+    value.x = fetched.x;
+    if (count > 1u) {
+        value.y = fetched.y;
+    }
+    if (count > 2u) {
+        value.z = fetched.z;
+    }
+    if (count > 3u) {
+        value.w = fetched.w;
     }
     return value;
 }

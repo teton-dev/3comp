@@ -241,6 +241,68 @@ pub(super) struct Draw<'a> {
 /// where something is staged in the ring, and its bytes.
 type Staged = (u64, u64);
 
+/// compact hardware vertex input layout for translated vertex shaders,
+/// bound dynamically via VK_EXT_vertex_input_dynamic_state without multiplying
+/// compiled pipelines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct VertexLayout {
+    /// bitmask of input registers 0..16 read by the shader unit.
+    declared: u16,
+    /// number of active vertex buffer bindings (0..=12).
+    binding_count: u8,
+    /// whether any declared register uses the stride-0 dummy binding (SSBO fallback or default).
+    has_dummy: bool,
+    /// stride in bytes for each active binding.
+    strides: [u32; 12],
+    /// per input register 0..16: (binding_idx, format_code, byte_offset).
+    /// format_code 0 = dummy binding (R32_SFLOAT at offset 0).
+    /// format_code 1..=16 = (ty * 4 + count) mapped through vertex_formats.
+    attrs: [(u8, u8, u32); 16],
+}
+
+/// queries which PICA200 vertex attribute formats the GPU supports natively
+/// for VK_FORMAT_FEATURE_VERTEX_BUFFER_BIT, promoting 3-component integer
+/// formats to 4-component when 3-component is unsupported (ring & heap pad +4B).
+fn query_vertex_formats(instance: &ash::Instance, physical: vk::PhysicalDevice) -> [vk::Format; 17] {
+    let supports = |fmt: vk::Format| -> bool {
+        // SAFETY: physical came from instance
+        let props = unsafe { instance.get_physical_device_format_properties(physical, fmt) };
+        props.buffer_features.contains(vk::FormatFeatureFlags::VERTEX_BUFFER)
+    };
+    let pick = |primary: vk::Format, fallback: vk::Format| -> vk::Format {
+        if supports(primary) {
+            primary
+        } else if fallback != vk::Format::UNDEFINED && supports(fallback) {
+            fallback
+        } else {
+            vk::Format::UNDEFINED
+        }
+    };
+    [
+        vk::Format::R32_SFLOAT, // 0: dummy / fallback binding (4 bytes at ring offset 0)
+        // ty 0: BYTE (signed 8-bit)
+        pick(vk::Format::R8_SSCALED, vk::Format::UNDEFINED),
+        pick(vk::Format::R8G8_SSCALED, vk::Format::UNDEFINED),
+        pick(vk::Format::R8G8B8_SSCALED, vk::Format::R8G8B8A8_SSCALED),
+        pick(vk::Format::R8G8B8A8_SSCALED, vk::Format::UNDEFINED),
+        // ty 1: UBYTE (unsigned 8-bit)
+        pick(vk::Format::R8_USCALED, vk::Format::UNDEFINED),
+        pick(vk::Format::R8G8_USCALED, vk::Format::UNDEFINED),
+        pick(vk::Format::R8G8B8_USCALED, vk::Format::R8G8B8A8_USCALED),
+        pick(vk::Format::R8G8B8A8_USCALED, vk::Format::UNDEFINED),
+        // ty 2: SHORT (signed 16-bit)
+        pick(vk::Format::R16_SSCALED, vk::Format::UNDEFINED),
+        pick(vk::Format::R16G16_SSCALED, vk::Format::UNDEFINED),
+        pick(vk::Format::R16G16B16_SSCALED, vk::Format::R16G16B16A16_SSCALED),
+        pick(vk::Format::R16G16B16A16_SSCALED, vk::Format::UNDEFINED),
+        // ty 3: FLOAT (32-bit IEEE float, mandatory in Vulkan 1.0)
+        pick(vk::Format::R32_SFLOAT, vk::Format::UNDEFINED),
+        pick(vk::Format::R32G32_SFLOAT, vk::Format::UNDEFINED),
+        pick(vk::Format::R32G32B32_SFLOAT, vk::Format::UNDEFINED),
+        pick(vk::Format::R32G32B32A32_SFLOAT, vk::Format::UNDEFINED),
+    ]
+}
+
 /// where stage_shading put what the vertex shader reads.
 #[derive(Clone, Copy)]
 struct ShadingStaged {
@@ -250,6 +312,9 @@ struct ShadingStaged {
     index_type: Option<vk::IndexType>,
     /// whether the inputs are the heap's rather than the ring's.
     kept: bool,
+    /// dynamic hardware vertex input layout and per-binding buffer offsets.
+    vertex_layout: VertexLayout,
+    vertex_offsets: [u64; 12],
 }
 
 /// what the command buffer was last set to draw with, which draws in a row
@@ -273,6 +338,7 @@ struct Set {
     /// the blend's configuration and the color mask.
     blend: Option<(Option<u32>, u32)>,
     logic_op: Option<Option<LogicOp>>,
+    vertex_layout: Option<VertexLayout>,
 }
 
 /// the bindings of the draws' descriptor set, three textures, the
@@ -315,6 +381,8 @@ struct Recorded {
     tables: u64,
     /// what the vertex shader reads, for a draw the GPU shades.
     shaded: Option<ShadingStaged>,
+    /// whether this draw uses a translated vertex shader (and dynamic vertex input when enabled).
+    translated: bool,
     /// where the vertices and the indices are, for one the CPU placed.
     placed: (u64, u64),
     count: u32,
@@ -1880,6 +1948,8 @@ pub(crate) struct Dynamic {
     pub(crate) blend: bool,
     /// the logic op on or off, and which.
     pub(crate) logic_op: bool,
+    /// vertex input bindings and attributes (VK_EXT_vertex_input_dynamic_state).
+    pub(crate) vertex_input: bool,
 }
 
 /// every generic pipeline a draw can need when the blend state is dynamic,
@@ -2282,7 +2352,7 @@ fn work(
     match job {
         Job::Translate(key, program) => {
             // a panic is a bug in the translation, which the CPU covers for
-            let source = std::panic::catch_unwind(|| glsl::translate(&program, key.1, &key.2))
+            let source = std::panic::catch_unwind(|| glsl::translate_native(&program, key.1, &key.2, dynamic.vertex_input))
                 .unwrap_or_else(|_| Err("the translation panicked".to_owned()));
             let made = source.and_then(|source| Ok((glsl::compile(&source)?, source)));
             match &made {
@@ -2425,6 +2495,9 @@ fn compile_pipeline(
     if dynamic.logic_op {
         dynamic_states.extend([vk::DynamicState::LOGIC_OP_ENABLE_EXT, vk::DynamicState::LOGIC_OP_EXT]);
     }
+    if dynamic.vertex_input && matches!(key.vertex, VertexStage::Translated(_)) {
+        dynamic_states.push(vk::DynamicState::VERTEX_INPUT_EXT);
+    }
     let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
     let color_formats = [COLOR_FORMAT];
     let depth_format = if key.depth { depth_format } else { vk::Format::UNDEFINED };
@@ -2518,6 +2591,12 @@ pub struct Hardware {
     dynamic: Dynamic,
     blend_state: Option<ash::ext::extended_dynamic_state3::Device>,
     logic_op_state: Option<ash::ext::extended_dynamic_state2::Device>,
+    vertex_input_state: Option<ash::ext::vertex_input_dynamic_state::Device>,
+    /// supported native Vulkan vertex attribute formats (indexed by format_code 0..=16).
+    vertex_formats: [vk::Format; 17],
+    /// hardware limits on vertex input binding stride and attribute offset.
+    max_vertex_stride: u32,
+    max_vertex_offset: u32,
     /// where the batch copied programs, by their fingerprints.
     programs: QuickMap<u64, u64>,
     /// the blocks the last draw staged, its uniforms and what else its
@@ -2659,7 +2738,7 @@ pub struct Hardware {
     twin_copies: QuickMap<DrawnTexture, Copied>,
     /// the batch the draw a draw in between follows staged its vertices
     /// and its indices in, and where, which the one in between reads too.
-    twinned_inputs: Option<(u64, Staged, Staged, bool)>,
+    twinned_inputs: Option<(u64, Staged, Staged, bool, VertexLayout, [u64; 12])>,
     batch: u64,
     name: String,
     /// how many times the console's resolution surfaces are drawn at.
@@ -2826,6 +2905,10 @@ impl Hardware {
             let compiler = Compiler::start(device.clone(), pipeline_cache, saving, layout, [fragment_shader, depth_fragment_shader], dynamic, depth_format);
             let blend_state = dynamic.blend.then(|| ash::ext::extended_dynamic_state3::Device::new(&instance, &device));
             let logic_op_state = dynamic.logic_op.then(|| ash::ext::extended_dynamic_state2::Device::new(&instance, &device));
+            let vertex_input_state = dynamic.vertex_input.then(|| ash::ext::vertex_input_dynamic_state::Device::new(&instance, &device));
+            let vertex_formats = query_vertex_formats(&instance, physical);
+            let max_vertex_stride = properties.limits.max_vertex_input_binding_stride;
+            let max_vertex_offset = properties.limits.max_vertex_input_attribute_offset;
             let mut hardware = Hardware {
                 ring: unmade(),
                 sets: SetPools::default(),
@@ -2878,6 +2961,10 @@ impl Hardware {
                 dynamic,
                 blend_state,
                 logic_op_state,
+                vertex_input_state,
+                vertex_formats,
+                max_vertex_stride,
+                max_vertex_offset,
                 programs: QuickMap::default(),
                 uniforms: Block::default(),
                 shading: Block::default(),
@@ -3001,7 +3088,11 @@ impl Hardware {
             for i in 0..hardware.free.len() {
                 hardware.free[i].ring = hardware.buffer(RING_SIZE, ring_usage, false)?;
             }
-            hardware.heap = hardware.buffer(HEAP_SIZE, vk::BufferUsageFlags::STORAGE_BUFFER, false)?;
+            hardware.heap = hardware.buffer(
+                HEAP_SIZE,
+                vk::BufferUsageFlags::STORAGE_BUFFER | vk::BufferUsageFlags::VERTEX_BUFFER,
+                false,
+            )?;
             log::debug!(
                 target: "zakuro_gpu::programs",
                 "storage buffers bind up to {} bytes at offsets of {}, the heap's {} and the ring's {} bytes, vertex fetch robust {}",
@@ -5001,12 +5092,12 @@ impl Hardware {
     /// once per blend function and the like. a program still being
     /// translated does not have its interpreted pipeline asked for, it
     /// would not be used for long.
-    fn pipeline_for(&mut self, key: PipelineKey, translating: bool) -> Result<vk::Pipeline, String> {
+    fn pipeline_for(&mut self, key: PipelineKey, translating: bool) -> Result<(vk::Pipeline, bool), String> {
         let (pipeline, path) = self.pipeline_path(key, translating)?;
         if key.vertex != VertexStage::Placed {
             SHADE_PATHS[path].fetch_add(1, Ordering::Relaxed);
         }
-        Ok(pipeline)
+        Ok((pipeline, path == 0))
     }
 
     /// pipeline_for's pipeline and which it was, see SHADE_PATHS.
@@ -5611,12 +5702,28 @@ impl Hardware {
         let mut starts = [0u32; 12];
         // whether the arrays are read from the heap
         let mut kept = false;
+        let native = self.vertex_input_state.is_some();
+        let mut vertex_layout = VertexLayout { declared: read, ..VertexLayout::default() };
+        let mut raw_binding_starts = [0u32; 12];
         let input_bytes = match shading.inputs {
             Inputs::Decoded(decoded) => {
                 // the registers a vertex reads in turn, four floats each
                 let stride = registers.len() as u32 * 16;
+                let use_native = native && !registers.is_empty() && stride <= self.max_vertex_stride && stride <= self.max_vertex_offset;
+                if use_native {
+                    vertex_layout.binding_count = 1;
+                    vertex_layout.strides[0] = stride;
+                    raw_binding_starts[0] = 0;
+                }
                 for (slot, &register) in registers.iter().enumerate() {
-                    attributes[register] = [0, stride, (slot as u32 * 16) | 3 << 8 | 4 << 16, 0];
+                    let offset = slot as u32 * 16;
+                    let native_count = if use_native {
+                        vertex_layout.attrs[register] = (0, 3 * 4 + 4, offset);
+                        4
+                    } else {
+                        0
+                    };
+                    attributes[register] = [0, stride, offset | 3 << 8 | 4 << 16, native_count];
                 }
                 ((decoded.len() * registers.len()).max(1) * 16) as u64
             }
@@ -5637,16 +5744,53 @@ impl Hardware {
                         total as u64 + 4
                     }
                 };
+                let mut array_to_binding = [u8::MAX; 12];
                 for &register in registers {
                     defaults[register] = raw.defaults[register];
                     if let Some(field) = raw.fields[register] {
                         let format = field.offset | field.ty << 8 | field.count << 16;
-                        attributes[register] = [starts[field.array], field.stride, format, 0];
+                        let mut native_count = 0u32;
+                        if native && (1..=4).contains(&field.count) && field.ty <= 3 {
+                            let format_code = (field.ty * 4 + field.count) as u8;
+                            let elem_align = match field.ty {
+                                3 => 4u32,
+                                2 => 2,
+                                _ => 1,
+                            };
+                            let stride_ok = field.stride <= self.max_vertex_stride && field.stride.is_multiple_of(elem_align);
+                            let offset_ok = field.offset <= self.max_vertex_offset && (starts[field.array] + field.offset).is_multiple_of(elem_align);
+                            if self.vertex_formats[format_code as usize] != vk::Format::UNDEFINED && stride_ok && offset_ok {
+                                let binding = if array_to_binding[field.array] != u8::MAX {
+                                    array_to_binding[field.array]
+                                } else {
+                                    let b = vertex_layout.binding_count;
+                                    array_to_binding[field.array] = b;
+                                    vertex_layout.strides[b as usize] = field.stride;
+                                    raw_binding_starts[b as usize] = starts[field.array];
+                                    vertex_layout.binding_count = b + 1;
+                                    b
+                                };
+                                if vertex_layout.strides[binding as usize] == field.stride {
+                                    vertex_layout.attrs[register] = (binding, format_code, field.offset);
+                                    native_count = field.count;
+                                }
+                            }
+                        }
+                        attributes[register] = [starts[field.array], field.stride, format, native_count];
                     }
                 }
                 bytes
             }
         };
+        if native {
+            let dummy_binding = vertex_layout.binding_count;
+            for &register in registers {
+                if attributes[register][3] == 0 {
+                    vertex_layout.has_dummy = true;
+                    vertex_layout.attrs[register] = (dummy_binding, 0, 0);
+                }
+            }
+        }
         // the arrays go in as slices, a flattened iterator has no length to
         // reserve by and pushes a word at a time
         let mut block = std::mem::take(&mut self.shading);
@@ -5687,10 +5831,10 @@ impl Hardware {
         // the draw in between reads the vertices its own draw staged just
         // before, only its uniforms differ
         let index_bytes = (count * index_size) as u64;
-        if let Some((batch, inputs, indices, were_kept)) = self.twinned_inputs.filter(|_| self.pass == Pass::Twin) {
-            if batch == self.batch && inputs.1 == input_bytes && indices.1 == index_bytes && were_kept == kept {
+        if let Some((batch, inputs, indices, were_kept, prev_layout, prev_offsets)) = self.twinned_inputs.filter(|_| self.pass == Pass::Twin) {
+            if batch == self.batch && inputs.1 == input_bytes && indices.1 == index_bytes && were_kept == kept && prev_layout == vertex_layout {
                 let ranges = [(program, PROGRAM_BYTES), (uniforms, SHADING_SIZE), inputs, indices];
-                return Ok(ShadingStaged { ranges, index_type, kept });
+                return Ok(ShadingStaged { ranges, index_type, kept, vertex_layout: prev_layout, vertex_offsets: prev_offsets });
             }
         }
 
@@ -5698,6 +5842,10 @@ impl Hardware {
             true => 0,
             false => self.stage(input_bytes, self.storage_alignment)?,
         };
+        let mut vertex_offsets = [0u64; 12];
+        for b in 0..vertex_layout.binding_count as usize {
+            vertex_offsets[b] = inputs + raw_binding_starts[b] as u64;
+        }
         match shading.inputs {
             _ if kept => {}
             Inputs::Decoded(decoded) => {
@@ -5748,10 +5896,10 @@ impl Hardware {
             Primitives::Raw { order: RawOrder::InARow(_), .. } => {}
         }
         if self.pass == Pass::Twinned {
-            self.twinned_inputs = Some((self.batch, (inputs, input_bytes), (indices, index_bytes), kept));
+            self.twinned_inputs = Some((self.batch, (inputs, input_bytes), (indices, index_bytes), kept, vertex_layout, vertex_offsets));
         }
         let ranges = [(program, PROGRAM_BYTES), (uniforms, SHADING_SIZE), (inputs, input_bytes), (indices, index_bytes)];
-        Ok(ShadingStaged { ranges, index_type, kept })
+        Ok(ShadingStaged { ranges, index_type, kept, vertex_layout, vertex_offsets })
     }
 
     /// where the heap has each of a draw's arrays, none when one of them is
@@ -6109,7 +6257,7 @@ impl Hardware {
             vertex,
             fragment,
         };
-        let pipeline = self.pipeline_for(key, translating)?;
+        let (pipeline, translated) = self.pipeline_for(key, translating)?;
 
         self.mark(Work::Draw, false);
         if self.uploads {
@@ -6256,6 +6404,7 @@ impl Hardware {
             uniforms: uniform_offset,
             tables,
             shaded,
+            translated,
             placed: (vertex_offset, index_offset),
             count: vertex_count as u32,
             topology,
@@ -6345,6 +6494,11 @@ impl Hardware {
             blend_constants: Some(r.blend_constants.map(f32::to_bits)),
             blend: Some((r.blend, r.color_mask)),
             logic_op: Some(r.logic_op),
+            vertex_layout: if r.translated && self.vertex_input_state.is_some() {
+                r.shaded.map(|s| s.vertex_layout)
+            } else {
+                None
+            },
         };
         let last = std::mem::replace(&mut self.set, set);
         // SAFETY: recording inside rendering, with everything the draw
@@ -6403,6 +6557,43 @@ impl Hardware {
                     ops.cmd_set_logic_op(commands, r.logic_op.map_or(vk::LogicOp::COPY, self::logic_op));
                 }
             }
+            if let (Some(vi), Some(layout)) = (&self.vertex_input_state, set.vertex_layout) {
+                if last.vertex_layout != set.vertex_layout {
+                    let mut bindings = [vk::VertexInputBindingDescription2EXT::default(); 13];
+                    let b_count = layout.binding_count as usize;
+                    for b in 0..b_count {
+                        bindings[b] = vk::VertexInputBindingDescription2EXT::default()
+                            .binding(b as u32)
+                            .stride(layout.strides[b])
+                            .input_rate(vk::VertexInputRate::VERTEX)
+                            .divisor(1);
+                    }
+                    let total_bindings = if layout.has_dummy {
+                        bindings[b_count] = vk::VertexInputBindingDescription2EXT::default()
+                            .binding(b_count as u32)
+                            .stride(0)
+                            .input_rate(vk::VertexInputRate::VERTEX)
+                            .divisor(1);
+                        b_count + 1
+                    } else {
+                        b_count
+                    };
+                    let mut attrs = [vk::VertexInputAttributeDescription2EXT::default(); 16];
+                    let mut a_count = 0;
+                    for reg in 0..16usize {
+                        if layout.declared & (1 << reg) != 0 {
+                            let (binding, fmt_code, offset) = layout.attrs[reg];
+                            attrs[a_count] = vk::VertexInputAttributeDescription2EXT::default()
+                                .location(reg as u32)
+                                .binding(binding as u32)
+                                .format(self.vertex_formats[fmt_code as usize])
+                                .offset(offset);
+                            a_count += 1;
+                        }
+                    }
+                    vi.cmd_set_vertex_input(commands, &bindings[..total_bindings], &attrs[..a_count]);
+                }
+            }
             if !writes.is_empty() {
                 if let Err(error) = self.bind_descriptors(commands, vk::PipelineBindPoint::GRAPHICS, self.layout, writes) {
                     // drawn with another draw's descriptors would be wrong: left out, and the
@@ -6421,13 +6612,31 @@ impl Hardware {
             }
             match vertex_infos {
                 _ if r.skip => {}
-                Some(infos) => match r.shaded.and_then(|staged| staged.index_type) {
-                    Some(index_type) => {
-                        device.cmd_bind_index_buffer(commands, self.ring.buffer, infos[3][0].offset, index_type);
-                        device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
+                Some(infos) => {
+                    if let (true, Some(staged)) = (r.translated && self.vertex_input_state.is_some(), r.shaded) {
+                        let layout = staged.vertex_layout;
+                        let b_count = layout.binding_count as usize;
+                        let total_bindings = b_count + usize::from(layout.has_dummy);
+                        if total_bindings > 0 {
+                            let source = if staged.kept { self.heap.buffer } else { self.ring.buffer };
+                            let mut vb_buffers = [source; 13];
+                            let mut vb_offsets = [0u64; 13];
+                            vb_offsets[..b_count].copy_from_slice(&staged.vertex_offsets[..b_count]);
+                            if layout.has_dummy {
+                                vb_buffers[b_count] = self.ring.buffer;
+                                vb_offsets[b_count] = 0;
+                            }
+                            device.cmd_bind_vertex_buffers(commands, 0, &vb_buffers[..total_bindings], &vb_offsets[..total_bindings]);
+                        }
                     }
-                    None => device.cmd_draw(commands, r.count, 1, 0, 0),
-                },
+                    match r.shaded.and_then(|staged| staged.index_type) {
+                        Some(index_type) => {
+                            device.cmd_bind_index_buffer(commands, self.ring.buffer, infos[3][0].offset, index_type);
+                            device.cmd_draw_indexed(commands, r.count, 1, 0, 0, 0);
+                        }
+                        None => device.cmd_draw(commands, r.count, 1, 0, 0),
+                    }
+                }
                 None => {
                     device.cmd_bind_vertex_buffers(commands, 0, &[self.ring.buffer], &[r.placed.0]);
                     device.cmd_bind_index_buffer(commands, self.ring.buffer, r.placed.1, vk::IndexType::UINT32);
@@ -9660,12 +9869,16 @@ pub(crate) fn render_device(
     if dynamic.logic_op {
         extensions.push(ash::ext::extended_dynamic_state2::NAME.as_ptr());
     }
+    if dynamic.vertex_input {
+        extensions.push(ash::ext::vertex_input_dynamic_state::NAME.as_ptr());
+    }
     let mut blend_state = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default()
         .extended_dynamic_state3_color_blend_enable(true)
         .extended_dynamic_state3_color_blend_equation(true)
         .extended_dynamic_state3_color_write_mask(true)
         .extended_dynamic_state3_logic_op_enable(dynamic.logic_op);
     let mut logic_op_state = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default().extended_dynamic_state2_logic_op(true);
+    let mut vertex_input_features = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default().vertex_input_dynamic_state(true);
     // what the GPU shades counted along with its times
     let statistics = std::env::var_os("ZAKURO_GPU_TIMES").is_some() && supported.pipeline_statistics_query == vk::TRUE;
     let frame_generation = crate::backend::renderer_options().is_some_and(|options| options.frame_generation);
@@ -9703,6 +9916,9 @@ pub(crate) fn render_device(
     if dynamic.logic_op {
         info = info.push_next(&mut logic_op_state);
     }
+    if dynamic.vertex_input {
+        info = info.push_next(&mut vertex_input_features);
+    }
     // SAFETY: the caller checked the device has all of this
     let device = unsafe { instance.create_device(physical, &info, None) }.map_err(vk_error("create a device"))?;
     // SAFETY: a queue the device was made with
@@ -9714,15 +9930,29 @@ pub(crate) fn render_device(
 /// which of the blend state the device lets draws set as they go, none
 /// with ZAKURO_STATIC_BLEND set, to compare the two.
 fn dynamic_state(instance: &ash::Instance, physical: vk::PhysicalDevice, logic_ops: bool) -> Dynamic {
-    if crate::backend::renderer_options().map_or_else(|| std::env::var_os("ZAKURO_STATIC_BLEND").is_some(), |options| options.static_blend) {
-        return Dynamic::default();
-    }
+    let static_blend = crate::backend::renderer_options().map_or_else(|| std::env::var_os("ZAKURO_STATIC_BLEND").is_some(), |options| options.static_blend);
     // SAFETY: the physical device came from this instance
     let available = unsafe { instance.enumerate_device_extension_properties(physical) }.unwrap_or_default();
     let has = |name: &std::ffi::CStr| available.iter().any(|e| e.extension_name_as_c_str() == Ok(name));
-    let (three, two) = (has(ash::ext::extended_dynamic_state3::NAME), has(ash::ext::extended_dynamic_state2::NAME));
+    let mut driver = vk::PhysicalDeviceDriverProperties::default();
+    let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+    // SAFETY: the physical device came from this instance, which is Vulkan 1.3
+    unsafe { instance.get_physical_device_properties2(physical, &mut properties) };
+    // Qualcomm's proprietary driver (Adreno 740 0.676.53) corrupts vertex attributes / UVs
+    // under VK_EXT_vertex_input_dynamic_state (solid single-texel colors on NSMB2 models),
+    // while Mesa Turnip handles it cleanly. ZAKURO_VERTEX_INPUT=1 or 0 overrides the choice.
+    let allow_vi = match std::env::var("ZAKURO_VERTEX_INPUT") {
+        Ok(value) => value != "0",
+        Err(_) => driver.driver_id != vk::DriverId::QUALCOMM_PROPRIETARY,
+    };
+    let (three, two, vi) = (
+        !static_blend && has(ash::ext::extended_dynamic_state3::NAME),
+        !static_blend && has(ash::ext::extended_dynamic_state2::NAME),
+        allow_vi && has(ash::ext::vertex_input_dynamic_state::NAME),
+    );
     let mut supported3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
     let mut supported2 = vk::PhysicalDeviceExtendedDynamicState2FeaturesEXT::default();
+    let mut supported_vi = vk::PhysicalDeviceVertexInputDynamicStateFeaturesEXT::default();
     {
         let mut features = vk::PhysicalDeviceFeatures2::default();
         if three {
@@ -9730,6 +9960,9 @@ fn dynamic_state(instance: &ash::Instance, physical: vk::PhysicalDevice, logic_o
         }
         if two {
             features = features.push_next(&mut supported2);
+        }
+        if vi {
+            features = features.push_next(&mut supported_vi);
         }
         // SAFETY: as above, with a chain of structures that live as long
         unsafe { instance.get_physical_device_features2(physical, &mut features) };
@@ -9743,7 +9976,8 @@ fn dynamic_state(instance: &ash::Instance, physical: vk::PhysicalDevice, logic_o
         && two
         && supported2.extended_dynamic_state2_logic_op == vk::TRUE
         && supported3.extended_dynamic_state3_logic_op_enable == vk::TRUE;
-    Dynamic { blend, logic_op }
+    let vertex_input = vi && supported_vi.vertex_input_dynamic_state == vk::TRUE;
+    Dynamic { blend, logic_op, vertex_input }
 }
 
 /// a device of the renderer's own, on the GPU pick chooses.
@@ -9991,7 +10225,7 @@ mod tests {
 
     #[test]
     fn pipeline_keys_round_trip_and_bad_files_are_ignored() {
-        let dynamic = Dynamic { blend: true, logic_op: false };
+        let dynamic = Dynamic { blend: true, logic_op: false, vertex_input: false };
         let keys = sample_keys();
         let bytes = encode_keys(&keys, dynamic);
         assert_eq!(decode_keys(&bytes, dynamic), keys);
