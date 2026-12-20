@@ -9,9 +9,9 @@ import java.util.*;
 /** Inspect exported ABI data without loading or executing untrusted native code. */
 final class NativeLibrary {
     /** recomp_abi::ABI of the pinned 3dsrecomp, and OLDEST_ABI, the oldest code it still runs. */
-    static final int ABI = 9, OLDEST_ABI = 9;
+    static final int ABI = 10, OLDEST_ABI = 10;
     /** recomp_abi::GENERATION of the pinned 3dsrecomp; older libraries run but are slower (recompiled.rs: outdated). */
-    static final int GENERATION = 5;
+    static final int GENERATION = 7;
     /** size_of::<Entry>() and size_of::<Module>() on AArch64 (abi/src/lib.rs at 73b8f9c, repr(C)). */
     static final int ENTRY_SIZE = 16, MODULE_SIZE = 32;
     private static final Set<String> DATA_EXPORTS = new HashSet<>(Arrays.asList("recomp_abi", "recomp_entry_count", "recomp_module_count", "recomp_generation"));

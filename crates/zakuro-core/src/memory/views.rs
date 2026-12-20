@@ -30,27 +30,17 @@ pub(super) enum Kind {
     Write,
 }
 
-impl Kind {
-    fn open(self) -> Access {
-        match self {
-            Kind::Read => Access::Read,
-            Kind::Write => Access::ReadWrite,
-        }
-    }
-}
-
-/// the views of a memory.
+/// the single unified 4 GiB view of a memory.
 pub(super) struct Views {
-    read: View,
-    write: View,
-    /// whether each page is open in each view, read and write, a bit each,
-    /// the page past the top too.
-    open: [Vec<u64>; 2],
-    /// what a page of nothing reads as, and where writes to it go.
+    view: View,
+    /// current hardware protection of each page in the view, the page past
+    /// the top too.
+    access: Vec<Access>,
+    /// what a page of nothing reads as, and where fallback writes to nothing go.
     zeros: Shared,
     sink: Shared,
-    /// the pages one of those stands in for, until they are placed again.
-    stand_ins: BTreeSet<(usize, Kind)>,
+    /// pages where zeros or sink stands in until placed again.
+    stand_ins: BTreeSet<usize>,
     /// the accesses let through once on each page held back for the GPU
     /// this frame, see STEPS_A_FRAME.
     stepped: BTreeMap<(usize, Kind), u32>,
@@ -67,16 +57,11 @@ const STEPS_A_FRAME: u32 = 16;
 /// pages in a view, the one past the top counted.
 const VIEW_PAGES: usize = view::VIEW_SIZE / PAGE;
 
-fn page_bits() -> Vec<u64> {
-    vec![0; VIEW_PAGES.div_ceil(64)]
-}
-
 impl Views {
     fn new() -> std::io::Result<Views> {
         Ok(Views {
-            read: View::new()?,
-            write: View::new()?,
-            open: [page_bits(), page_bits()],
+            view: View::new()?,
+            access: vec![Access::None; VIEW_PAGES],
             zeros: Shared::new(PAGE)?,
             sink: Shared::new(PAGE)?,
             stand_ins: BTreeSet::new(),
@@ -84,60 +69,47 @@ impl Views {
         })
     }
 
-    fn view(&mut self, kind: Kind) -> &mut View {
-        match kind {
-            Kind::Read => &mut self.read,
-            Kind::Write => &mut self.write,
-        }
-    }
-
     fn is_open(&self, kind: Kind, page: usize) -> bool {
-        self.open[kind as usize][page / 64] & (1 << (page % 64)) != 0
-    }
-
-    fn set_open(&mut self, kind: Kind, page: usize, open: bool) {
-        let word = &mut self.open[kind as usize][page / 64];
-        if open {
-            *word |= 1 << (page % 64);
-        } else {
-            *word &= !(1 << (page % 64));
+        match kind {
+            Kind::Read => matches!(self.access[page], Access::Read | Access::ReadWrite),
+            Kind::Write => matches!(self.access[page], Access::ReadWrite),
         }
     }
 
-    /// lets accesses through pages first..end, or not.
-    fn protect(&mut self, kind: Kind, first: usize, end: usize, open: bool) {
-        let access = if open { kind.open() } else { Access::None };
-        if let Err(error) = self.view(kind).protect(first * PAGE, (end - first) * PAGE, access) {
-            panic!("pages 0x{first:X} to 0x{end:X} of the {kind:?} view can't be made {access:?}: {error}");
+    /// sets hardware access on pages first..end.
+    fn protect(&mut self, first: usize, end: usize, access: Access) {
+        if let Err(error) = self.view.protect(first * PAGE, (end - first) * PAGE, access) {
+            panic!("pages 0x{first:X} to 0x{end:X} of the view can't be made {access:?}: {error}");
         }
-        for page in first..end {
-            self.set_open(kind, page, open);
-        }
+        self.access[first..end].fill(access);
     }
 
-    /// zeros, or the sink, at a page of nothing.
-    fn stand_in(&mut self, kind: Kind, page: usize) -> bool {
-        let (backing, access) = match kind {
-            Kind::Read => (&self.zeros, Access::Read),
-            Kind::Write => (&self.sink, Access::ReadWrite),
-        };
-        let view = match kind {
-            Kind::Read => &mut self.read,
-            Kind::Write => &mut self.write,
-        };
-        if let Err(error) = view.map(page * PAGE, backing, 0, PAGE, access) {
-            log::error!("no stand-in for page 0x{page:X} of the {kind:?} view: {error}");
+    /// maps zeros (read-only) at a page of nothing.
+    fn stand_in_zeros(&mut self, page: usize) -> bool {
+        if let Err(error) = self.view.map(page * PAGE, &self.zeros, 0, PAGE, Access::Read) {
+            log::error!("no zeros stand-in for page 0x{page:X} of the view: {error}");
             return false;
         }
-        self.stand_ins.insert((page, kind));
-        self.set_open(kind, page, true);
+        self.stand_ins.insert(page);
+        self.access[page] = Access::Read;
+        true
+    }
+
+    /// maps sink (read-write) at an unmapped page when once-discard isn't available.
+    fn stand_in_sink(&mut self, page: usize) -> bool {
+        if let Err(error) = self.view.map(page * PAGE, &self.sink, 0, PAGE, Access::ReadWrite) {
+            log::error!("no sink stand-in for page 0x{page:X} of the view: {error}");
+            return false;
+        }
+        self.stand_ins.insert(page);
+        self.access[page] = Access::ReadWrite;
         true
     }
 }
 
 impl Memory {
     /// what recompiled code reading and writing memory as memory says goes
-    /// through: the views, or the CPU's page tables.
+    /// through: the unified view, or the CPU's page tables.
     pub(crate) fn reach(&mut self, memory: recomp_abi::Memory) -> (*mut u8, *mut u8) {
         match memory {
             recomp_abi::Memory::Views => self.views(),
@@ -148,70 +120,81 @@ impl Memory {
         }
     }
 
-    /// where guest address 0 is in the views recompiled code reads and
+    /// where guest address 0 is in the unified view recompiled code reads and
     /// writes through, made the first time it runs, with every page as the
-    /// tables have it.
+    /// tables have it. returns (base, base) for ABI compatibility.
     pub fn views(&mut self) -> (*mut u8, *mut u8) {
         if self.views.is_none() {
-            let views = Views::new().unwrap_or_else(|error| panic!("no views of the guest's memory for recompiled code: {error}"));
+            let views = Views::new().unwrap_or_else(|error| panic!("no view of the guest's memory for recompiled code: {error}"));
             self.views = Some(Box::new(views));
             self.place(0, PAGE_TABLE_ENTRIES);
         }
-        let views = self.views.as_ref().expect("views just made");
-        (views.read.base(), views.write.base())
+        let base = self.views.as_ref().expect("views just made").view.base();
+        (base, base)
     }
 
-    /// maps pages first..end of both views as the tables have them now, in
-    /// place of whatever was there, a stand-in too.
+    /// maps pages first..end of the unified view as the tables have them now,
+    /// in place of whatever was there, stand-ins too.
     pub(super) fn place(&mut self, first: usize, end: usize) {
         let Memory { views, read_table, write_table, cpu_read_table, cpu_write_table, phys, .. } = self;
         let Some(views) = views else { return };
-        for (kind, table, cpu) in [(Kind::Read, &*read_table, &*cpu_read_table), (Kind::Write, &*write_table, &*cpu_write_table)] {
-            let mut page = first;
-            while page < end {
-                let start = page;
-                let at = table[page];
-                if at.is_null() {
-                    while page < end && table[page].is_null() {
-                        page += 1;
-                    }
-                    if let Err(error) = views.view(kind).unmap(start * PAGE, (page - start) * PAGE) {
-                        panic!("pages 0x{start:X} to 0x{page:X} of the {kind:?} view can't be unmapped: {error}");
-                    }
-                    for page in start..page {
-                        views.set_open(kind, page, false);
-                    }
-                    continue;
-                }
-                let Some((shared, offset)) = phys.shared_of(at) else {
-                    panic!("page 0x{page:X} of the {kind:?} table points at no memory of the console's");
-                };
-                let open = !cpu[page].is_null();
-                // a run of pages one after another in the same memory, all
-                // open or all closed, goes in as one mapping
-                page += 1;
-                while page < end
-                    && table[page] == at.wrapping_add((page - start) * PAGE)
-                    && offset + (page - start + 1) * PAGE <= shared.len()
-                    && !cpu[page].is_null() == open
-                {
+        let desired = |p: usize| -> (*mut u8, Access) {
+            let ptr = if !read_table[p].is_null() { read_table[p] } else { write_table[p] };
+            if ptr.is_null() {
+                return (std::ptr::null_mut(), Access::None);
+            }
+            let can_read = !cpu_read_table[p].is_null();
+            let can_write = !cpu_write_table[p].is_null();
+            let access = if !can_read {
+                Access::None
+            } else if can_write {
+                Access::ReadWrite
+            } else {
+                Access::Read
+            };
+            (ptr, access)
+        };
+        let mut page = first;
+        while page < end {
+            let start = page;
+            let (at, access) = desired(page);
+            if at.is_null() {
+                while page < end && read_table[page].is_null() && write_table[page].is_null() {
                     page += 1;
                 }
-                let access = if open { kind.open() } else { Access::None };
-                if let Err(error) = views.view(kind).map(start * PAGE, shared, offset, (page - start) * PAGE, access) {
-                    panic!("pages 0x{start:X} to 0x{page:X} of the {kind:?} view can't be mapped: {error}");
+                if let Err(error) = views.view.unmap(start * PAGE, (page - start) * PAGE) {
+                    panic!("pages 0x{start:X} to 0x{page:X} of the view can't be unmapped: {error}");
                 }
-                for page in start..page {
-                    views.set_open(kind, page, open);
-                }
+                views.access[start..page].fill(Access::None);
+                continue;
             }
-            views.stand_ins.retain(|&(page, which)| which != kind || page < first || page >= end);
+            let Some((shared, offset)) = phys.shared_of(at) else {
+                panic!("page 0x{page:X} of the page table points at no memory of the console's");
+            };
+            // a run of pages one after another in the same memory with the same
+            // access goes in as one mapping
+            page += 1;
+            while page < end {
+                let (next_at, next_access) = desired(page);
+                if next_at != at.wrapping_add((page - start) * PAGE)
+                    || offset + (page - start + 1) * PAGE > shared.len()
+                    || next_access != access
+                {
+                    break;
+                }
+                page += 1;
+            }
+            if let Err(error) = views.view.map(start * PAGE, shared, offset, (page - start) * PAGE, access) {
+                panic!("pages 0x{start:X} to 0x{page:X} of the view can't be mapped: {error}");
+            }
+            views.access[start..page].fill(access);
         }
+        views.stand_ins.retain(|&page| page < first || page >= end);
     }
 
     /// has the CPU's table hold back pages first..end from now on, or let
     /// them through again, where something is mapped there. a page held
-    /// back closes in the view at once, one let through opens at the next
+    /// back downgrades in the view at once, one let through opens at the next
     /// fault there.
     pub(super) fn set_cpu_pages(&mut self, kind: Kind, first: usize, end: usize, through: bool) {
         let (table, cpu) = match kind {
@@ -225,19 +208,38 @@ impl Memory {
             return;
         }
         let Some(views) = &mut self.views else { return };
-        // the open pages with something mapped, in runs, so a page of
-        // nothing doesn't take an access it hasn't got
+        let read_table = &self.read_table;
+        let cpu_read_table = &self.cpu_read_table;
         let mut page = first;
         while page < end {
-            if table[page].is_null() || !views.is_open(kind, page) || views.stand_ins.contains(&(page, kind)) {
+            let need = |p: usize, views: &Views| -> Option<Access> {
+                if read_table[p].is_null() || views.stand_ins.contains(&p) {
+                    return None;
+                }
+                match kind {
+                    Kind::Read => (views.access[p] != Access::None).then_some(Access::None),
+                    Kind::Write => {
+                        if views.access[p] != Access::ReadWrite {
+                            return None;
+                        }
+                        if cpu_read_table[p].is_null() {
+                            Some(Access::None)
+                        } else {
+                            Some(Access::Read)
+                        }
+                    }
+                }
+            };
+            let Some(target) = need(page, views) else {
                 page += 1;
                 continue;
-            }
+            };
             let start = page;
-            while page < end && !table[page].is_null() && views.is_open(kind, page) && !views.stand_ins.contains(&(page, kind)) {
+            page += 1;
+            while page < end && need(page, views) == Some(target) {
                 page += 1;
             }
-            views.protect(kind, start, page, false);
+            views.protect(start, page, target);
         }
     }
 
@@ -253,32 +255,29 @@ impl Memory {
     /// again and counts.
     pub(crate) fn take_back_stand_ins(&mut self) {
         let Some(views) = &mut self.views else { return };
-        for (page, kind) in std::mem::take(&mut views.stand_ins) {
+        for page in std::mem::take(&mut views.stand_ins) {
             if page < PAGE_TABLE_ENTRIES {
                 // the table's own mapping, closed, where something is there
                 self.place(page, page + 1);
                 continue;
             }
             let views = self.views.as_mut().expect("views with stand-ins");
-            if let Err(error) = views.view(kind).unmap(page * PAGE, PAGE) {
-                panic!("the page past the top of the {kind:?} view can't be unmapped: {error}");
+            if let Err(error) = views.view.unmap(page * PAGE, PAGE) {
+                panic!("the page past the top of the view can't be unmapped: {error}");
             }
-            views.set_open(kind, page, false);
+            views.access[page] = Access::None;
         }
     }
 
     /// a fault of recompiled code at a host address: what the bus does for
     /// the access, which then goes again, or goes through once where once
-    /// says the system can. Not when the address is in neither view, or
+    /// says the system can. Not when the address is not in the view, or
     /// nothing the access needs can be done, which ends the process with the
     /// fault. side is the turn running on the side, if one is.
-    fn fault(&mut self, address: usize, mut side: Option<&mut Sandbox>, once: bool) -> Fault {
+    fn fault(&mut self, address: usize, write: bool, mut side: Option<&mut Sandbox>, once: bool) -> Fault {
         let Some(views) = &self.views else { return Fault::Not };
-        let (kind, at) = match (views.read.offset(address), views.write.offset(address)) {
-            (Some(at), _) => (Kind::Read, at),
-            (_, Some(at)) => (Kind::Write, at),
-            _ => return Fault::Not,
-        };
+        let Some(at) = views.view.offset(address) else { return Fault::Not };
+        let kind = if write { Kind::Write } else { Kind::Read };
         // an access across pages may fault at its start on the open first
         // page: the next one is what it needs then
         let page = at / PAGE;
@@ -296,22 +295,38 @@ impl Memory {
             return Fault::Not;
         }
         let index = page % PAGE_TABLE_ENTRIES;
-        let mapped = page < PAGE_TABLE_ENTRIES && !self.table(kind)[index].is_null();
+        let has_read = page < PAGE_TABLE_ENTRIES && !self.read_table[index].is_null();
+        let has_write = page < PAGE_TABLE_ENTRIES && !self.write_table[index].is_null();
+        let mapped = match kind {
+            Kind::Read => has_read,
+            Kind::Write => has_write,
+        };
         if !mapped {
             self.note_fault(address);
-            return again(self.views.as_mut().expect("views that faulted").stand_in(kind, page));
+            let views = self.views.as_mut().expect("views that faulted");
+            return match kind {
+                Kind::Read => again(views.stand_in_zeros(page)),
+                Kind::Write => {
+                    if !has_read && !views.stand_ins.contains(&page) {
+                        if !views.stand_in_zeros(page) {
+                            return Fault::Not;
+                        }
+                    }
+                    if once {
+                        let page_addr = views.view.base() as usize + page * PAGE;
+                        Fault::Once { page: page_addr, alias: std::ptr::null_mut() }
+                    } else if !has_read {
+                        again(views.stand_in_sink(page))
+                    } else {
+                        Fault::Not
+                    }
+                }
+            };
         }
         if self.cpu_table(kind)[index].is_null() {
             let base = (index as u32) << PAGE_BITS;
             let on_the_side = side.is_some();
             match (self.gpu_sync.is_some(), side) {
-                // what the GPU drew comes down before the code reads or
-                // writes over it: where the access can go through once,
-                // only what it can reach, the widest access from address to
-                // the page's end, and the page stays held back for the rest
-                // of it, so a write beside a buffer the GPU drew doesn't
-                // wait for the whole page's; otherwise the whole page's, all
-                // being one fault
                 (true, _) => {
                     let (from, len) = match once {
                         true => (address, (view::WIDEST_ACCESS as u32).min(PAGE_SIZE - (address & (PAGE_SIZE - 1)))),
@@ -328,10 +343,8 @@ impl Memory {
                         let views = self.views.as_mut().expect("views that faulted");
                         let steps = views.stepped.entry((page, kind)).or_insert(0);
                         *steps += 1;
-                        // a turn on the side doesn't write back what the
-                        // GPU drew, see below
                         if *steps <= STEPS_A_FRAME || on_the_side {
-                            let page = views.view(kind).base() as usize + page * PAGE;
+                            let page = views.view.base() as usize + page * PAGE;
                             return Fault::Once { page, alias: self.table(kind)[index] };
                         }
                         match kind {
@@ -340,14 +353,10 @@ impl Memory {
                         }
                     }
                 }
-                // a write of a turn on the side ending a watch only
                 (false, _) if kind == Kind::Write && !super::guarded_page(&self.write_guards, index) => self.wrote_page(base),
-                // a turn on the side, which runs inside an svc, where
-                // nothing comes down: it reads what isn't there yet, so it
-                // fails, and the rest of it reads zeros
                 (false, Some(side)) => {
                     side.failed = true;
-                    return again(self.views.as_mut().expect("views that faulted").stand_in(kind, page));
+                    return again(self.views.as_mut().expect("views that faulted").stand_in_zeros(page));
                 }
                 (false, None) => {
                     log::error!("recompiled code {kind:?} 0x{address:08X}, held back for the GPU, with no GPU to sync");
@@ -359,7 +368,29 @@ impl Memory {
                 return Fault::Not;
             }
         }
-        self.views.as_mut().expect("views that faulted").protect(kind, page, page + 1, true);
+        // hardware MMU cannot grant write-only; if reads are still guarded while
+        // writes are allowed, let this write through once or unguard reads.
+        if kind == Kind::Write && self.cpu_read_table[index].is_null() {
+            if once {
+                let views = self.views.as_ref().expect("views that faulted");
+                let page_addr = views.view.base() as usize + page * PAGE;
+                return Fault::Once { page: page_addr, alias: self.write_table[index] };
+            }
+            if self.gpu_sync.is_some() {
+                let base = (index as u32) << PAGE_BITS;
+                self.unguard(base, PAGE_SIZE);
+            } else {
+                return Fault::Not;
+            }
+        }
+        let target_access = if !self.cpu_read_table[index].is_null() && !self.cpu_write_table[index].is_null() {
+            Access::ReadWrite
+        } else if !self.cpu_read_table[index].is_null() {
+            Access::Read
+        } else {
+            return Fault::Not;
+        };
+        self.views.as_mut().expect("views that faulted").protect(page, page + 1, target_access);
         Fault::Again
     }
 
@@ -389,9 +420,9 @@ impl Memory {
 /// polling loop's: writing it fails the turn, and the write goes to a sink,
 /// or nowhere.
 pub(crate) struct Sandbox {
-    /// the view and its sink, made the first time code reaching memory
-    /// through views runs on the side.
-    view: Option<(View, Shared)>,
+    /// the unified view, zeros, and sink, made the first time code reaching
+    /// memory through views runs on the side.
+    view: Option<(View, Shared, Shared)>,
     /// the empty write table, made the first time code compiled with page
     /// tables runs on the side.
     table: Vec<*mut u8>,
@@ -399,7 +430,9 @@ pub(crate) struct Sandbox {
     /// kept for their room.
     touched: Vec<Touched>,
     used: usize,
-    /// pages the sink stands in at.
+    /// pages mapped read-only in the unified sandbox view for reads.
+    mapped_ro: Vec<usize>,
+    /// pages where zeros or sink stands in.
     sunk: Vec<usize>,
     /// whether the turn did what no polling loop does.
     pub(crate) failed: bool,
@@ -422,19 +455,22 @@ impl Sandbox {
             table: Vec::new(),
             touched: Vec::new(),
             used: 0,
+            mapped_ro: Vec::new(),
             sunk: Vec::new(),
             failed: false,
         }
     }
 
-    /// what the turn's code writes through, as it reaches memory.
+    /// what the turn's code reaches memory through (unified view for Views,
+    /// or empty write table for PageTables).
     pub(crate) fn reach(&mut self, memory: recomp_abi::Memory) -> *mut u8 {
         match memory {
             recomp_abi::Memory::Views => {
-                let (view, _) = self.view.get_or_insert_with(|| {
+                let (view, _, _) = self.view.get_or_insert_with(|| {
                     let view = View::new().unwrap_or_else(|error| panic!("no view for turns on the side: {error}"));
+                    let zeros = Shared::new(PAGE).unwrap_or_else(|error| panic!("no zeros for turns on the side: {error}"));
                     let sink = Shared::new(PAGE).unwrap_or_else(|error| panic!("no sink for turns on the side: {error}"));
-                    (view, sink)
+                    (view, zeros, sink)
                 });
                 view.base()
             }
@@ -447,25 +483,69 @@ impl Sandbox {
         }
     }
 
-    fn has(&self, page: usize) -> bool {
+    fn has_write(&self, page: usize) -> bool {
         self.touched[..self.used].iter().any(|touched| touched.page == page) || self.sunk.contains(&page)
     }
 
-    /// a write of the turn faulting at a host address, in this view or not.
-    fn fault(&mut self, memory: &mut Memory, address: usize) -> bool {
-        let Some(at) = self.view.as_ref().and_then(|(view, _)| view.offset(address)) else { return false };
-        let page = at / PAGE;
-        if !self.has(page) {
-            return self.open(memory, page);
-        }
-        page + 1 < VIEW_PAGES && !self.has(page + 1) && self.open(memory, page + 1)
+    fn has_read(&self, page: usize) -> bool {
+        self.has_write(page) || self.mapped_ro.contains(&page)
     }
 
-    /// has the turn write page for real from now on, or the sink.
-    fn open(&mut self, memory: &mut Memory, page: usize) -> bool {
-        let at = if page < PAGE_TABLE_ENTRIES { memory.cpu_write_table[page] } else { std::ptr::null_mut() };
+    fn satisfies(&self, page: usize, write: bool) -> bool {
+        if write { self.has_write(page) } else { self.has_read(page) }
+    }
+
+    /// a read or write of the turn faulting at a host address, in this view or not.
+    fn fault(&mut self, memory: &mut Memory, address: usize, write: bool) -> bool {
+        let Some(at) = self.view.as_ref().and_then(|(view, _, _)| view.offset(address)) else { return false };
+        let page = at / PAGE;
+        if !self.satisfies(page, write) {
+            return self.open(memory, page, write);
+        }
+        page + 1 < VIEW_PAGES && !self.satisfies(page + 1, write) && self.open(memory, page + 1, write)
+    }
+
+    /// maps page in the sandbox view for read (RO) or write (RW after saving
+    /// original bytes), or maps zeros/sink and marks failed.
+    fn open(&mut self, memory: &mut Memory, page: usize, write: bool) -> bool {
+        if !write {
+            let at = if page < PAGE_TABLE_ENTRIES { memory.cpu_read_table[page] } else { std::ptr::null_mut() };
+            let backing = (!at.is_null()).then(|| memory.phys.shared_of(at)).flatten();
+            let (view, zeros, _) = self.view.as_mut().expect("a view the turn faulted in");
+            if let Some((shared, offset)) = backing {
+                if let Err(error) = view.map(page * PAGE, shared, offset, PAGE, Access::Read) {
+                    log::error!("page 0x{page:X} can't be read on the side: {error}");
+                    return false;
+                }
+                self.mapped_ro.push(page);
+                return true;
+            }
+            if page >= PAGE_TABLE_ENTRIES || memory.read_table[page].is_null() {
+                memory.note_fault((page * PAGE) as u32);
+            } else {
+                self.failed = true;
+            }
+            if let Err(error) = view.map(page * PAGE, zeros, 0, PAGE, Access::Read) {
+                log::error!("no zeros at page 0x{page:X} for a turn on the side: {error}");
+                return false;
+            }
+            self.sunk.push(page);
+            return true;
+        }
+
+        let at = if page < PAGE_TABLE_ENTRIES && !memory.cpu_read_table[page].is_null() {
+            memory.cpu_write_table[page]
+        } else {
+            std::ptr::null_mut()
+        };
         let backing = (!at.is_null()).then(|| memory.phys.shared_of(at)).flatten();
-        let (view, sink) = self.view.as_mut().expect("a view the turn faulted in");
+        let was_ro = if let Some(pos) = self.mapped_ro.iter().position(|&p| p == page) {
+            self.mapped_ro.swap_remove(pos);
+            true
+        } else {
+            false
+        };
+        let (view, _, sink) = self.view.as_mut().expect("a view the turn faulted in");
         let Some((shared, offset)) = backing else {
             self.failed = true;
             if let Err(error) = view.map(page * PAGE, sink, 0, PAGE, Access::ReadWrite) {
@@ -475,7 +555,12 @@ impl Sandbox {
             self.sunk.push(page);
             return true;
         };
-        if let Err(error) = view.map(page * PAGE, shared, offset, PAGE, Access::ReadWrite) {
+        let res = if was_ro {
+            view.protect(page * PAGE, PAGE, Access::ReadWrite)
+        } else {
+            view.map(page * PAGE, shared, offset, PAGE, Access::ReadWrite)
+        };
+        if let Err(error) = res {
             log::error!("page 0x{page:X} can't be written on the side: {error}");
             return false;
         }
@@ -614,8 +699,15 @@ impl Sandbox {
 
     /// leaves no page in the view.
     fn close(&mut self) {
-        let pages = self.touched[..self.used].iter().map(|touched| touched.page).chain(self.sunk.drain(..)).collect::<Vec<_>>();
-        if let Some((view, _)) = &mut self.view {
+        let mut pages: Vec<usize> = self.touched[..self.used]
+            .iter()
+            .map(|touched| touched.page)
+            .chain(self.mapped_ro.drain(..))
+            .chain(self.sunk.drain(..))
+            .collect();
+        pages.sort_unstable();
+        pages.dedup();
+        if let Some((view, _, _)) = &mut self.view {
             for page in pages {
                 if let Err(error) = view.unmap(page * PAGE, PAGE) {
                     panic!("page 0x{page:X} of the view for turns on the side can't be unmapped: {error}");
@@ -661,7 +753,7 @@ impl Drop for Running {
 }
 
 /// a fault in a view, in the thread that made it.
-fn on_fault(address: usize, once: bool) -> Fault {
+fn on_fault(address: usize, write: bool, once: bool) -> Fault {
     let (memory, side) = RUNNING.get();
     if memory.is_null() {
         return Fault::Not;
@@ -670,8 +762,8 @@ fn on_fault(address: usize, once: bool) -> Fault {
     // the middle of an access, holding no borrow of either
     let (memory, side) = unsafe { (&mut *memory, side.as_mut()) };
     match side {
-        Some(side) if side.view.as_ref().is_some_and(|(view, _)| view.offset(address).is_some()) => again(side.fault(memory, address)),
-        side => memory.fault(address, side, once),
+        Some(side) if side.view.as_ref().is_some_and(|(view, _, _)| view.offset(address).is_some()) => again(side.fault(memory, address, write)),
+        side => memory.fault(address, write, side, once),
     }
 }
 

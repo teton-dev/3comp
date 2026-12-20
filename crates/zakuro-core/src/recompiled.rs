@@ -263,6 +263,60 @@ unsafe extern "C" fn write32(ctx: *mut Context, address: u32, value: u32) {
     unsafe { memory(ctx).write32(address, value) }
 }
 
+/// saves and restores AArch64 hardware FPCR so guest FPSCR.FZ (flush-to-zero)
+/// executes in hardware inside recompiled code without affecting the host.
+#[cfg(target_arch = "aarch64")]
+struct FpcrGuard {
+    saved: u64,
+}
+
+#[cfg(target_arch = "aarch64")]
+impl FpcrGuard {
+    #[inline(always)]
+    fn enter(guest_fpscr: u32) -> Self {
+        let saved: u64;
+        // SAFETY: reading FPCR on AArch64 is always valid in EL0
+        unsafe { std::arch::asm!("mrs {}, fpcr", out(reg) saved, options(nomem, nostack)) };
+        Self::sync(guest_fpscr);
+        Self { saved }
+    }
+
+    #[inline(always)]
+    fn sync(guest_fpscr: u32) {
+        const FZ: u64 = 1 << 24;
+        let cur: u64;
+        // SAFETY: reading/writing FPCR.FZ on AArch64 is always valid in EL0
+        unsafe { std::arch::asm!("mrs {}, fpcr", out(reg) cur, options(nomem, nostack)) };
+        let want = (cur & !FZ) | ((guest_fpscr as u64) & FZ);
+        if cur != want {
+            unsafe { std::arch::asm!("msr fpcr, {}", in(reg) want, options(nomem, nostack)) };
+        }
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+impl Drop for FpcrGuard {
+    #[inline(always)]
+    fn drop(&mut self) {
+        // SAFETY: restoring previously saved host FPCR
+        unsafe { std::arch::asm!("msr fpcr, {}", in(reg) self.saved, options(nomem, nostack)) };
+    }
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+struct FpcrGuard;
+
+#[cfg(not(target_arch = "aarch64"))]
+impl FpcrGuard {
+    #[inline(always)]
+    fn enter(_guest_fpscr: u32) -> Self {
+        Self
+    }
+
+    #[inline(always)]
+    fn sync(_guest_fpscr: u32) {}
+}
+
 /// runs one instruction the code left to the interpreter.
 unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
     unsafe {
@@ -276,6 +330,7 @@ unsafe extern "C" fn interpret(ctx: *mut Context, address: u32, _opcode: u32) {
         system.cpu.regs[15] = address;
         let exit = system.cpu.step(&mut system.memory);
         store(&system.cpu, ctx);
+        FpcrGuard::sync(system.cpu.vfp.fpscr);
         let step = if ctx.thumb != 0 { 2 } else { 4 };
         if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
             machine.pending = exit;
@@ -680,6 +735,7 @@ impl Library {
         // SAFETY: as above, the code's faults are its accesses to memory,
         // which only code reaching memory through views makes
         let running = (reach == recomp_abi::Memory::Views).then(|| unsafe { crate::memory::running(&raw mut (*system).memory, std::ptr::null_mut()) });
+        let _fpcr = FpcrGuard::enter(unsafe { *fpscr });
 
         let stop = loop {
             if ctx.budget <= 0 {
@@ -711,12 +767,13 @@ impl Library {
                 _ => {}
             }
         };
+        drop(_fpcr);
         drop(running);
 
         // SAFETY: the code is done with the system
         let cpu = unsafe { &mut (*system).cpu };
         load(&ctx, cpu);
-        let ran = machine.budget.saturating_sub(ctx.budget.max(0)).max(0) as u64;
+        let ran = machine.budget.saturating_sub(ctx.budget).max(0) as u64;
         // the interpreter counted the instructions it ran for the code, which
         // the budget already has
         cpu.cycles = machine.cycles + ran;
@@ -857,6 +914,7 @@ unsafe extern "C" fn side_interpret(ctx: *mut Context, address: u32, _opcode: u3
         let exit = cpu.step(&mut SideBus(&mut system.memory));
         store(&cpu, ctx);
         (run.vfp, run.fpscr) = (cpu.vfp.regs, cpu.vfp.fpscr);
+        FpcrGuard::sync(run.fpscr);
         let step = if ctx.thumb != 0 { 2 } else { 4 };
         if exit.is_some() || ctx.r[15] != address.wrapping_add(step) {
             run.failed = true;
@@ -1000,8 +1058,17 @@ impl Library {
         unsafe { (*memory).take_back_stand_ins() };
         let faulted = unsafe { (*memory).faulted() };
         let reach = self.code.memory();
-        let (read_view, _) = unsafe { (*memory).reach(reach) };
-        let write_view = sandbox.reach(reach);
+        let (read_view, write_view) = match reach {
+            recomp_abi::Memory::Views => {
+                // unified single view: both reads and writes go through the sandbox view
+                let view = sandbox.reach(reach);
+                (view, view)
+            }
+            recomp_abi::Memory::PageTables => {
+                let (read_view, _) = unsafe { (*memory).reach(reach) };
+                (read_view, sandbox.reach(reach))
+            }
+        };
         sandbox.failed = false;
         let mut svcs = Vec::with_capacity(period);
         svcs.push((core.r[15] | core.thumb() as u32, 0, 0x28));
@@ -1064,6 +1131,7 @@ impl Library {
         ctx.user = &raw mut run as *mut c_void;
         // SAFETY: as above, the sandbox outlives the run too
         let running = (reach == recomp_abi::Memory::Views).then(|| unsafe { crate::memory::running(memory, sandbox) });
+        let _fpcr = FpcrGuard::enter(run.fpscr);
         while run.end.is_none() && !run.failed {
             let code = match self.lookup(ctx.r[15] | ctx.thumb as u32) {
                 Some(code) if ctx.budget > 0 => code,
@@ -1079,6 +1147,7 @@ impl Library {
                 break;
             }
         }
+        drop(_fpcr);
         drop(running);
         *mutex = run.mutex;
         // SAFETY: as above

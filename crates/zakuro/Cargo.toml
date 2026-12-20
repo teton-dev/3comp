@@ -32,7 +32,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 toml = "1.1.6"
 rfd = { version = "0.17.2", default-features = false, features = ["xdg-portal"] }
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "webp", "bmp"] }
-recomp3ds = { git = "https://github.com/teton-dev/3dsrecomp", rev = "d039c0a1554ee9cdfe8919dba778e2ffc37eac59" }
+recomp3ds = { git = "https://github.com/Senooy/3dsrecomp", rev = "0c1c70059fc653eefbbc86f0b26f9607d7e7af4c" }
 sha2 = "0.10"
 gilrs = { version = "0.11.2", features = ["serde-serialize"] }
 

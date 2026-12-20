@@ -17,14 +17,14 @@ use sha2::{Digest, Sha256};
 
 /// The 3dsrecomp revision zakuro-android's Cargo.toml pins (a test checks they agree): it decides the
 /// generated C and the compiler flags 3dsrecomp adds, so it is part of every key and identity.
-pub(crate) const RECOMP_REV: &str = "d039c0a1554ee9cdfe8919dba778e2ffc37eac59";
+pub(crate) const RECOMP_REV: &str = "0c1c70059fc653eefbbc86f0b26f9607d7e7af4c";
 
 /// What a kept object is named with, before ".o": its key, 64 hex digits.
 const OBJECT_EXTENSION: &str = "o";
 /// An object being kept is written under this name first, then renamed, so a kept object is never partial.
 const PARTIAL_SUFFIX: &str = ".partial";
 
-/// The overrides the app compiles into a title: oras-mods' for the Gen 6 and Gen 7 Pokémon games,
+/// The overrides the app compiles into a title: oras-mods' for the Gen 6 and Gen 7 PokÃ©mon games,
 /// exalt-mods' for Fire Emblem Awakening, none for the rest. Both crates give none for another title.
 /// For a game built with its update, update is the update's remaster version: an update relinks the code
 /// (in Alpha Sapphire 1.4 all 21 of native 60's addresses hold other code), so only overrides ported to
@@ -411,7 +411,7 @@ mod tests {
 
     #[test]
     fn each_title_gets_its_own_overrides() {
-        // Gen 6 and 7 Pokémon from oras-mods, Awakening from exalt-mods, a plain title none
+        // Gen 6 and 7 PokÃ©mon from oras-mods, Awakening from exalt-mods, a plain title none
         assert_eq!(override_sources(0x0004_0000_0005_5D00, None).unwrap(), oras_mods::overrides(0x0004_0000_0005_5D00));
         assert_eq!(override_sources(exalt_mods::USA, None).unwrap(), exalt_mods::overrides(exalt_mods::USA).unwrap());
         assert!(!override_sources(exalt_mods::USA, None).unwrap().is_empty());

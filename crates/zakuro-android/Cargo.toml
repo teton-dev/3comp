@@ -53,5 +53,5 @@ zakuro-gpu = { path = "../zakuro-gpu", features = ["vulkan"] }
 exalt-mods = { path = "../exalt-mods" }
 # Omega Ruby and Alpha Sapphire game-code overrides
 oras-mods = { path = "../oras-mods" }
-recomp3ds = { git = "https://github.com/teton-dev/3dsrecomp", rev = "d039c0a1554ee9cdfe8919dba778e2ffc37eac59" }
+recomp3ds = { git = "https://github.com/Senooy/3dsrecomp", rev = "0c1c70059fc653eefbbc86f0b26f9607d7e7af4c" }
 zakuro-fs = { path = "../zakuro-fs" }

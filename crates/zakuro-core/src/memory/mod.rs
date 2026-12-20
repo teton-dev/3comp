@@ -258,12 +258,28 @@ impl Memory {
     pub fn watch_physical(&mut self, paddr: u32, len: u32) -> u64 {
         self.watches += 1;
         let watch = self.watches;
+        let mut pages_to_close: Vec<usize> = Vec::new();
         for page in physical_pages(paddr, len) {
             if let std::collections::hash_map::Entry::Vacant(entry) = self.watched.entry(page) {
                 entry.insert(watch);
                 for index in alias_pages(&self.mappings, page) {
-                    self.set_cpu_pages(Kind::Write, index, index + 1, false);
+                    pages_to_close.push(index);
                 }
+            }
+        }
+        if !pages_to_close.is_empty() {
+            pages_to_close.sort_unstable();
+            pages_to_close.dedup();
+            let mut i = 0;
+            while i < pages_to_close.len() {
+                let start = pages_to_close[i];
+                let mut end = start + 1;
+                i += 1;
+                while i < pages_to_close.len() && pages_to_close[i] == end {
+                    end += 1;
+                    i += 1;
+                }
+                self.set_cpu_pages(Kind::Write, start, end, false);
             }
         }
         watch
@@ -281,13 +297,29 @@ impl Memory {
         if self.watched.is_empty() {
             return;
         }
+        let mut pages_to_open: Vec<usize> = Vec::new();
         for page in physical_pages(paddr, len) {
             if self.watched.remove(&page).is_some() {
                 for index in alias_pages(&self.mappings, page) {
                     if !guarded_page(&self.write_guards, index) {
-                        self.set_cpu_pages(Kind::Write, index, index + 1, true);
+                        pages_to_open.push(index);
                     }
                 }
+            }
+        }
+        if !pages_to_open.is_empty() {
+            pages_to_open.sort_unstable();
+            pages_to_open.dedup();
+            let mut i = 0;
+            while i < pages_to_open.len() {
+                let start = pages_to_open[i];
+                let mut end = start + 1;
+                i += 1;
+                while i < pages_to_open.len() && pages_to_open[i] == end {
+                    end += 1;
+                    i += 1;
+                }
+                self.set_cpu_pages(Kind::Write, start, end, true);
             }
         }
     }
