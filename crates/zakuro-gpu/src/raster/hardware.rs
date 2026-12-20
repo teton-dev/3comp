@@ -938,8 +938,8 @@ impl SetPools {
             if fresh {
                 let sizes = [
                     (vk::DescriptorType::COMBINED_IMAGE_SAMPLER, 3),
-                    (vk::DescriptorType::UNIFORM_BUFFER, 1),
-                    (vk::DescriptorType::STORAGE_BUFFER, 4),
+                    (vk::DescriptorType::UNIFORM_BUFFER, 2),
+                    (vk::DescriptorType::STORAGE_BUFFER, 3),
                     (vk::DescriptorType::STORAGE_IMAGE, 3),
                     (vk::DescriptorType::SAMPLED_IMAGE, 2),
                 ]
@@ -1122,7 +1122,7 @@ fn warms_programs() -> bool {
 const MOST_KEYS: usize = 4096;
 const MOST_KEY_BYTES: u64 = 16 << 20;
 const KEYS_MAGIC: &[u8; 4] = b"ZKPK";
-const KEYS_VERSION: u32 = 1;
+const KEYS_VERSION: u32 = 2;
 /// bytes of one key in the file.
 const KEY_BYTES: usize = 1 + 1 + 4 + 4 + FRAGMENT_CONSTANTS * 4;
 
@@ -2757,7 +2757,7 @@ impl Hardware {
                         .binding(binding)
                         .descriptor_type(match binding {
                             0..=2 => vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-                            3 => vk::DescriptorType::UNIFORM_BUFFER,
+                            3 | 6 => vk::DescriptorType::UNIFORM_BUFFER,
                             _ => vk::DescriptorType::STORAGE_BUFFER,
                         })
                         .descriptor_count(1)
@@ -5663,7 +5663,7 @@ impl Hardware {
         words.extend([x, y, width, height].map(f32::to_bits));
         words.extend_from_slice(attributes.as_flattened());
         words.extend(defaults.as_flattened().iter().map(|value| value.to_bits()));
-        let uniforms = self.stage_block(&mut block, SHADING_SIZE, self.storage_alignment);
+        let uniforms = self.stage_block(&mut block, SHADING_SIZE, self.uniform_alignment);
         self.shading = block;
         let uniforms = uniforms?;
 
@@ -6320,6 +6320,7 @@ impl Hardware {
                 (0..=2, _) => write.descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER).image_info(&image_infos[binding]),
                 (3, _) => write.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&uniform_info),
                 (4, _) => write.descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&tables_info),
+                (6, Some(infos)) => write.descriptor_type(vk::DescriptorType::UNIFORM_BUFFER).buffer_info(&infos[1]),
                 (_, Some(infos)) => write.descriptor_type(vk::DescriptorType::STORAGE_BUFFER).buffer_info(&infos[binding - 5]),
                 (_, None) => unreachable!("bound only for a draw the GPU shades"),
             };

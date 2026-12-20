@@ -1203,7 +1203,7 @@ fn executed(subroutines: &[u64], nodes: &[Node]) -> u64 {
 /// works it out, its fields folded in.
 fn taken(op: &Op) -> String {
     let instruction = op.instruction;
-    let set = format!("((bools & {}u) != 0u)", 1u32 << instruction.bool_index());
+    let set = format!("((meta.x & {}u) != 0u)", 1u32 << instruction.bool_index());
     match op.opcode {
         OpCode::Call | OpCode::Break => "true".to_owned(),
         OpCode::CallU | OpCode::IfU => set,
@@ -1271,13 +1271,11 @@ layout(location = 3) noperspective out float out_depth;
 layout(location = 4) out vec4 out_quaternion;
 layout(location = 5) out vec4 out_view;
 
-layout(std430, set = 0, binding = 6) readonly buffer Shading {
+layout(std140, set = 0, binding = 6) uniform Shading {
     vec4 floats[96];
     ivec4 integers[4];
-    uint bools;
-    uint entry;
-    uint pad[2];
-    uint semantics[24];
+    uvec4 meta;
+    uvec4 semantics[6];
     vec4 depth_map;
     vec4 viewport;
     uvec4 attributes[16];

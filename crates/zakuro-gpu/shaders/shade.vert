@@ -19,17 +19,15 @@ layout(std430, set = 0, binding = 5) readonly buffer Program {
     uint descriptors[128];
 };
 
-layout(std430, set = 0, binding = 6) readonly buffer Shading {
+layout(std140, set = 0, binding = 6) uniform Shading {
     vec4 floats[96];
     // per integer uniform, the count, start and step of a loop
     ivec4 integers[4];
-    uint bools;
-    uint entry;
-    uint pad[2];
-    // per semantic component, the output register times four plus the
-    // component, or none, position xyzw, color rgba, texture coordinates
-    // 0, 1 and 2 uv, quaternion xyzw and view xyz
-    uint semantics[24];
+    // x = bools, y = entry
+    uvec4 meta;
+    // per semantic component (packed 4 per uvec4), the output register times
+    // four plus the component, or none
+    uvec4 semantics[6];
     // x, the depth map's scale, y, its offset
     vec4 depth_map;
     // left, bottom, width and height
@@ -209,7 +207,7 @@ bool flow_condition(uint word, uint opcode) {
         return true;
     }
     uint bool_index = (word >> 22u) & 0xFu;
-    bool set = (bools & (1u << bool_index)) != 0u;
+    bool set = (meta.x & (1u << bool_index)) != 0u;
     // callu, ifu
     if (opcode == 0x26u || opcode == 0x27u) {
         return set;
@@ -318,7 +316,7 @@ void multiply_add(uint word, uint opcode) {
 }
 
 void run() {
-    uint pc = entry;
+    uint pc = meta.y;
     // a program that never ends is a decoding bug, cap it rather than hang
     for (uint budget = 0u; budget < 0x10000u; budget++) {
         // finishing a block, go round a loop again, or return to whatever
@@ -396,7 +394,7 @@ void run() {
 // a semantic component's value, the default for one no register carries,
 // zero for one past the registers the output mask enables
 float semantic(uint which, float missing) {
-    uint slot = semantics[which];
+    uint slot = semantics[which >> 2u][which & 3u];
     if (slot == NONE) {
         return missing;
     }
